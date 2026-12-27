@@ -1,0 +1,393 @@
+import {
+  formatDateInputAutoSlash,
+  formatDayDDMMYYYY,
+  getLogicalDay,
+  parseDDMMYYYYToISO,
+} from '../domain/dates.ts';
+import type { Goal, Milestone, Task, TaskType } from '../domain/types.ts';
+import {
+  validateGoalInput,
+  validateTaskInput,
+  type GoalInput,
+  type TaskInput,
+} from '../domain/store.ts';
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function createDDMMYYYYInput(id: string, initialIsoDay: string | null): HTMLInputElement {
+  const input = el('input', 'field-input mono');
+  input.id = id;
+  input.type = 'text';
+  input.inputMode = 'numeric';
+  input.maxLength = 10;
+  input.placeholder = 'DD/MM/YYYY';
+  input.autocomplete = 'off';
+  input.value = initialIsoDay ? formatDayDDMMYYYY(initialIsoDay) : '';
+  input.addEventListener('input', () => {
+    const formatted = formatDateInputAutoSlash(input.value);
+    if (input.value !== formatted) {
+      input.value = formatted;
+    }
+  });
+  return input;
+}
+
+function openSheet(title: string, buildBody: (close: () => void, panel: HTMLElement) => void): void {
+  const existing = document.querySelector('.sheet-backdrop');
+  if (existing) existing.remove();
+
+  const backdrop = el('div', 'sheet-backdrop');
+  const panel = el('div', 'sheet-panel');
+  panel.setAttribute('role', 'dialog');
+  panel.setAttribute('aria-modal', 'true');
+  panel.setAttribute('aria-label', title);
+
+  panel.appendChild(el('h2', 'sheet-title', title));
+
+  const close = () => {
+    window.removeEventListener('keydown', onKeyDown);
+    backdrop.remove();
+  };
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    }
+  };
+
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) close();
+  });
+  window.addEventListener('keydown', onKeyDown);
+
+  buildBody(close, panel);
+  backdrop.appendChild(panel);
+  document.body.appendChild(backdrop);
+
+  const firstInput = panel.querySelector<HTMLElement>('input, select, button');
+  firstInput?.focus();
+}
+
+export function openGoalSheet({
+  goal = null,
+  onSave,
+}: {
+  goal?: Goal | null;
+  onSave: (input: GoalInput) => void;
+}): void {
+  const isEdit = Boolean(goal);
+  const defaultDeadline = goal?.deadline ?? getLogicalDay();
+
+  openSheet(isEdit ? 'EDIT GOAL' : 'NEW GOAL', (close, panel) => {
+    const form = el('form', 'sheet-form');
+    form.noValidate = true;
+
+    const titleGroup = el('div', 'field-group');
+    const titleLabel = el('label', 'field-label', 'GOAL TITLE');
+    titleLabel.setAttribute('for', 'goal-title-input');
+    const titleInput = el('input', 'field-input');
+    titleInput.id = 'goal-title-input';
+    titleInput.type = 'text';
+    titleInput.placeholder = 'e.g. Ship mobile release';
+    titleInput.maxLength = 120;
+    titleInput.value = goal?.title ?? '';
+    titleGroup.append(titleLabel, titleInput);
+
+    const deadlineGroup = el('div', 'field-group');
+    const deadlineLabel = el('label', 'field-label', 'DEADLINE (DD/MM/YYYY)');
+    deadlineLabel.setAttribute('for', 'goal-deadline-input');
+    const deadlineInput = createDDMMYYYYInput('goal-deadline-input', defaultDeadline);
+    deadlineGroup.append(deadlineLabel, deadlineInput);
+
+    const errEl = el('p', 'sheet-error');
+    errEl.hidden = true;
+
+    const actions = el('div', 'sheet-actions');
+    const cancelBtn = el('button', 'btn btn-outline btn-compact', 'CANCEL');
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', close);
+
+    const saveBtn = el('button', 'btn btn-primary btn-compact', 'SAVE');
+    saveBtn.type = 'submit';
+    actions.append(cancelBtn, saveBtn);
+
+    form.append(titleGroup, deadlineGroup, errEl, actions);
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const parsedDeadline = parseDDMMYYYYToISO(deadlineInput.value) ?? '';
+      const input: GoalInput = {
+        title: titleInput.value,
+        deadline: parsedDeadline,
+      };
+      const error = validateGoalInput(input);
+      if (error) {
+        errEl.textContent = error;
+        errEl.hidden = false;
+        return;
+      }
+      close();
+      onSave(input);
+    });
+
+    panel.appendChild(form);
+  });
+}
+
+export function openMilestoneSheet({
+  milestone = null,
+  onSave,
+}: {
+  milestone?: Milestone | null;
+  onSave: (title: string) => void;
+}): void {
+  const isEdit = Boolean(milestone);
+
+  openSheet(isEdit ? 'EDIT MILESTONE' : 'NEW MILESTONE', (close, panel) => {
+    const form = el('form', 'sheet-form');
+    form.noValidate = true;
+
+    const titleGroup = el('div', 'field-group');
+    const titleLabel = el('label', 'field-label', 'MILESTONE TITLE');
+    titleLabel.setAttribute('for', 'ms-title-input');
+    const titleInput = el('input', 'field-input');
+    titleInput.id = 'ms-title-input';
+    titleInput.type = 'text';
+    titleInput.placeholder = 'e.g. Core layout';
+    titleInput.maxLength = 120;
+    titleInput.value = milestone?.title ?? '';
+    titleGroup.append(titleLabel, titleInput);
+
+    const errEl = el('p', 'sheet-error');
+    errEl.hidden = true;
+
+    const actions = el('div', 'sheet-actions');
+    const cancelBtn = el('button', 'btn btn-outline btn-compact', 'CANCEL');
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', close);
+
+    const saveBtn = el('button', 'btn btn-primary btn-compact', 'SAVE');
+    saveBtn.type = 'submit';
+    actions.append(cancelBtn, saveBtn);
+
+    form.append(titleGroup, errEl, actions);
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const cleaned = titleInput.value.trim();
+      if (!cleaned) {
+        errEl.textContent = 'Title required';
+        errEl.hidden = false;
+        return;
+      }
+      close();
+      onSave(cleaned);
+    });
+
+    panel.appendChild(form);
+  });
+}
+
+export function openTaskSheet({
+  goalId,
+  milestones,
+  task = null,
+  defaultMilestoneId = null,
+  onSave,
+}: {
+  goalId: string;
+  milestones: Milestone[];
+  task?: Task | null;
+  defaultMilestoneId?: string | null;
+  onSave: (input: TaskInput) => void;
+}): void {
+  const isEdit = Boolean(task);
+  const today = getLogicalDay();
+  let selectedType: TaskType = task?.type ?? 'daily';
+  let selectedWeeklyTarget = task?.timesPerWeek ?? 3;
+
+  openSheet(isEdit ? 'EDIT TASK' : 'NEW TASK', (close, panel) => {
+    const form = el('form', 'sheet-form');
+    form.noValidate = true;
+
+    const titleGroup = el('div', 'field-group');
+    const titleLabel = el('label', 'field-label', 'TASK TITLE');
+    titleLabel.setAttribute('for', 'task-title-input');
+    const titleInput = el('input', 'field-input');
+    titleInput.id = 'task-title-input';
+    titleInput.type = 'text';
+    titleInput.placeholder = 'Start with a verb';
+    titleInput.maxLength = 140;
+    titleInput.value = task?.title ?? '';
+    titleGroup.append(titleLabel, titleInput);
+
+    // Type segmented control
+    const typeGroup = el('div', 'field-group');
+    typeGroup.appendChild(el('span', 'field-label', 'CADENCE'));
+    const seg = el('div', 'segmented-control');
+    const types: { id: TaskType; label: string }[] = [
+      { id: 'once', label: 'ONCE' },
+      { id: 'daily', label: 'DAILY' },
+      { id: 'weekly', label: 'WEEKLY' },
+    ];
+    const typeButtons = new Map<TaskType, HTMLButtonElement>();
+    for (const item of types) {
+      const btn = el('button', 'segmented-item', item.label);
+      btn.type = 'button';
+      btn.addEventListener('click', () => {
+        selectedType = item.id;
+        syncTypeUI();
+      });
+      typeButtons.set(item.id, btn);
+      seg.appendChild(btn);
+    }
+    typeGroup.appendChild(seg);
+
+    // Minutes + Milestone
+    const row2 = el('div', 'sheet-row-2');
+    const minGroup = el('div', 'field-group');
+    const minLabel = el('label', 'field-label', 'MINUTES');
+    minLabel.setAttribute('for', 'task-min-input');
+    const minInput = el('input', 'field-input mono');
+    minInput.id = 'task-min-input';
+    minInput.type = 'number';
+    minInput.min = '1';
+    minInput.max = '600';
+    minInput.inputMode = 'numeric';
+    minInput.value = String(task?.minutes ?? 20);
+    minGroup.append(minLabel, minInput);
+
+    const msGroup = el('div', 'field-group');
+    const msLabel = el('label', 'field-label', 'MILESTONE');
+    msLabel.setAttribute('for', 'task-ms-select');
+    const msSelect = el('select', 'field-select');
+    msSelect.id = 'task-ms-select';
+    const noneOpt = el('option', undefined, 'Direct to goal');
+    noneOpt.value = '';
+    msSelect.appendChild(noneOpt);
+    const activeMilestones = milestones
+      .slice()
+      .sort((a, b) => a.order - b.order);
+    for (const m of activeMilestones) {
+      const opt = el('option', undefined, `${String(m.order).padStart(2, '0')} · ${m.title}`);
+      opt.value = m.id;
+      msSelect.appendChild(opt);
+    }
+    msSelect.value = task ? task.milestoneId ?? '' : defaultMilestoneId ?? '';
+    msGroup.append(msLabel, msSelect);
+    row2.append(minGroup, msGroup);
+
+    // Weekly target (1..6)
+    const weeklyGroup = el('div', 'field-group');
+    weeklyGroup.appendChild(el('span', 'field-label', 'TIMES PER WEEK (1–6)'));
+    const weeklySeg = el('div', 'segmented-control');
+    const weeklyButtons = new Map<number, HTMLButtonElement>();
+    for (let n = 1; n <= 6; n += 1) {
+      const btn = el('button', 'segmented-item mono', String(n));
+      btn.type = 'button';
+      btn.addEventListener('click', () => {
+        selectedWeeklyTarget = n;
+        syncWeeklyButtons();
+      });
+      weeklyButtons.set(n, btn);
+      weeklySeg.appendChild(btn);
+    }
+    weeklyGroup.appendChild(weeklySeg);
+
+    // Dates (strictly DD/MM/YYYY inputs)
+    const dateRow = el('div', 'sheet-row-2');
+    const startGroup = el('div', 'field-group');
+    const startLabel = el('label', 'field-label', 'START DATE');
+    startLabel.setAttribute('for', 'task-start-input');
+    const startInput = createDDMMYYYYInput('task-start-input', task?.startDate ?? today);
+    startGroup.append(startLabel, startInput);
+
+    const endGroup = el('div', 'field-group');
+    const endLabel = el('label', 'field-label', 'END DATE (OPT)');
+    endLabel.setAttribute('for', 'task-end-input');
+    const endInput = createDDMMYYYYInput(
+      'task-end-input',
+      task?.type !== 'once' ? task?.endDate ?? null : null
+    );
+    endGroup.append(endLabel, endInput);
+    dateRow.append(startGroup, endGroup);
+
+    const errEl = el('p', 'sheet-error');
+    errEl.hidden = true;
+
+    const actions = el('div', 'sheet-actions');
+    const cancelBtn = el('button', 'btn btn-outline btn-compact', 'CANCEL');
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', close);
+
+    const saveBtn = el('button', 'btn btn-primary btn-compact', 'SAVE');
+    saveBtn.type = 'submit';
+    actions.append(cancelBtn, saveBtn);
+
+    form.append(titleGroup, typeGroup, row2, weeklyGroup, dateRow, errEl, actions);
+
+    function syncWeeklyButtons() {
+      for (const [n, btn] of weeklyButtons.entries()) {
+        btn.classList.toggle('is-active', n === selectedWeeklyTarget);
+      }
+    }
+
+    function syncTypeUI() {
+      for (const [id, btn] of typeButtons.entries()) {
+        btn.classList.toggle('is-active', id === selectedType);
+      }
+      const isOnce = selectedType === 'once';
+      const isWeekly = selectedType === 'weekly';
+      weeklyGroup.hidden = !isWeekly;
+      endGroup.hidden = isOnce;
+      startLabel.textContent = isOnce ? 'SCHEDULED (DD/MM/YYYY)' : 'START (DD/MM/YYYY)';
+      syncWeeklyButtons();
+    }
+
+    syncTypeUI();
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const parsedStart = parseDDMMYYYYToISO(startInput.value) ?? '';
+      const rawEndTrimmed = endInput.value.trim();
+      const parsedEnd =
+        selectedType === 'once'
+          ? parsedStart
+          : rawEndTrimmed === ''
+            ? null
+            : (parseDDMMYYYYToISO(rawEndTrimmed) ?? 'invalid');
+
+      const input: TaskInput = {
+        goalId,
+        milestoneId: msSelect.value || null,
+        title: titleInput.value,
+        type: selectedType,
+        minutes: Number(minInput.value),
+        startDate: parsedStart,
+        endDate: parsedEnd,
+        timesPerWeek: selectedType === 'weekly' ? selectedWeeklyTarget : null,
+      };
+      const error = validateTaskInput(input);
+      if (error) {
+        errEl.textContent = error;
+        errEl.hidden = false;
+        return;
+      }
+      close();
+      onSave(input);
+    });
+
+    panel.appendChild(form);
+  });
+}

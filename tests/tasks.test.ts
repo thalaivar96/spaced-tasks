@@ -1,0 +1,631 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildFullYearHeatMap,
+  buildHeatMapPage,
+  computeGoalProgress,
+  computeHeatMapShade,
+  evaluateDayActivity,
+  HEATMAP_PAGE_COUNT,
+} from '../src/domain/analytics.ts';
+import {
+  applyImportedPlan,
+  buildFixPrompt,
+  buildPlannerPrompt,
+  checkDailyPlanLoad,
+  parseAndValidatePlanText,
+} from '../src/domain/plan.ts';
+import {
+  formatDateInputAutoSlash,
+  formatDayDDMMYYYY,
+  getLogicalDay,
+  getWeekEndSunday,
+  getWeekStartMonday,
+  parseDDMMYYYYToISO,
+} from '../src/domain/dates.ts';
+import { getTodaySummary } from '../src/domain/schedule.ts';
+import {
+  addGoal,
+  addMilestone,
+  addTask,
+  createEmptyStore,
+  removeTaskLogById,
+  softDeleteTask,
+  toggleTaskLog,
+  updateTask,
+  validateGoalInput,
+  validateTaskInput,
+} from '../src/domain/store.ts';
+
+test('4 AM day cutoff counts 1:00 AM and 3:59 AM as previous day, 4:00 AM as new day', () => {
+  assert.equal(getLogicalDay(new Date(2026, 11, 28, 1, 0, 0)), '2026-12-27');
+  assert.equal(getLogicalDay(new Date(2026, 11, 28, 3, 59, 59)), '2026-12-27');
+  assert.equal(getLogicalDay(new Date(2026, 11, 28, 4, 0, 0)), '2026-12-28');
+  assert.equal(formatDayDDMMYYYY('2026-12-27'), '27/12/2026');
+});
+
+test('DD/MM/YYYY parsing and auto-slash formatting reject invalid calendar dates', () => {
+  assert.equal(parseDDMMYYYYToISO('27/12/2026'), '2026-12-27');
+  assert.equal(parseDDMMYYYYToISO('29/02/2024'), '2024-02-29');
+  assert.equal(parseDDMMYYYYToISO('29/02/2026'), null);
+  assert.equal(parseDDMMYYYYToISO('12/27/2026'), null);
+  assert.equal(formatDateInputAutoSlash('27122026'), '27/12/2026');
+});
+
+test('Monday-first week bounds group Sunday with previous Monday', () => {
+  assert.equal(getWeekStartMonday('2026-12-27'), '2026-12-21');
+  assert.equal(getWeekEndSunday('2026-12-27'), '2026-12-27');
+  assert.equal(getWeekStartMonday('2026-12-28'), '2026-12-28');
+  assert.equal(getWeekEndSunday('2026-12-28'), '2027-01-03');
+});
+
+test('once task carries forward until done, stays untickable on completion day, then hides', () => {
+  let store = createEmptyStore();
+  const g = addGoal(store, { title: 'Ship app', deadline: '2026-12-31' });
+  store = g.store;
+  const t = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: null,
+    title: 'Draft notes',
+    type: 'once',
+    minutes: 15,
+    startDate: '2026-12-25',
+    endDate: '2026-12-25',
+    timesPerWeek: null,
+  });
+  store = t.store;
+
+  const beforeTick = getTodaySummary(store, '2026-12-27');
+  assert.equal(beforeTick.totalCount, 1);
+  assert.equal(beforeTick.doneCount, 0);
+  assert.equal(beforeTick.groups[0].items[0].carriedFromDay, '2026-12-25');
+
+  store = toggleTaskLog(store, t.task.id, '2026-12-27').store;
+  const sameDay = getTodaySummary(store, '2026-12-27');
+  assert.equal(sameDay.totalCount, 1);
+  assert.equal(sameDay.doneCount, 1);
+
+  const nextDay = getTodaySummary(store, '2026-12-28');
+  assert.equal(nextDay.totalCount, 0);
+});
+
+test('daily task does not carry forward missed days and stops after endDate', () => {
+  let store = createEmptyStore();
+  const g = addGoal(store, { title: 'Read', deadline: '2026-12-31' });
+  store = g.store;
+  const t = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: null,
+    title: 'Read 10 pages',
+    type: 'daily',
+    minutes: 20,
+    startDate: '2026-12-25',
+    endDate: '2026-12-27',
+    timesPerWeek: null,
+  });
+  store = t.store;
+
+  assert.equal(getTodaySummary(store, '2026-12-26').totalCount, 1);
+  assert.equal(getTodaySummary(store, '2026-12-27').totalCount, 1);
+  assert.equal(getTodaySummary(store, '2026-12-28').totalCount, 0);
+});
+
+test('weekly task hides once target met in Mon-Sun week and resets Monday', () => {
+  let store = createEmptyStore();
+  const g = addGoal(store, { title: 'Fitness', deadline: '2027-01-31' });
+  store = g.store;
+  const t = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: null,
+    title: 'Run 5k',
+    type: 'weekly',
+    minutes: 30,
+    startDate: '2026-12-21',
+    endDate: null,
+    timesPerWeek: 2,
+  });
+  store = t.store;
+
+  store = toggleTaskLog(store, t.task.id, '2026-12-22').store;
+  assert.equal(getTodaySummary(store, '2026-12-23').totalCount, 1);
+  assert.equal(getTodaySummary(store, '2026-12-23').groups[0].items[0].weeklyDoneCount, 1);
+
+  store = toggleTaskLog(store, t.task.id, '2026-12-24').store;
+  assert.equal(getTodaySummary(store, '2026-12-24').doneCount, 1);
+  assert.equal(getTodaySummary(store, '2026-12-25').totalCount, 0);
+  assert.equal(getTodaySummary(store, '2026-12-27').totalCount, 0);
+
+  assert.equal(getTodaySummary(store, '2026-12-28').totalCount, 1);
+  assert.equal(getTodaySummary(store, '2026-12-28').groups[0].items[0].weeklyDoneCount, 0);
+});
+
+test('editing or deleting a task leaves past day activity logs unchanged', () => {
+  let store = createEmptyStore();
+  const g = addGoal(store, { title: 'Learn', deadline: '2027-01-31' });
+  store = g.store;
+  const ms = addMilestone(store, g.goal.id, 'Foundations');
+  store = ms.store;
+  const t = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: ms.milestone.id,
+    title: 'Practice scales',
+    type: 'daily',
+    minutes: 25,
+    startDate: '2026-12-20',
+    endDate: null,
+    timesPerWeek: null,
+  });
+  store = t.store;
+
+  store = toggleTaskLog(store, t.task.id, '2026-12-26', new Date(2026, 11, 26, 20, 0, 0)).store;
+
+  store = updateTask(store, t.task.id, {
+    goalId: g.goal.id,
+    milestoneId: ms.milestone.id,
+    title: 'Practice arpeggios',
+    type: 'daily',
+    minutes: 45,
+    startDate: '2026-12-20',
+    endDate: null,
+    timesPerWeek: null,
+  });
+  store = softDeleteTask(store, t.task.id).store;
+
+  const detail = evaluateDayActivity(store, '2026-12-26', '2026-12-27');
+  assert.equal(detail.doneCount, 1);
+  assert.equal(detail.doneItems[0].title, 'Practice scales');
+  assert.equal(detail.doneItems[0].minutes, 25);
+});
+
+test('goal progress counts planned occurrences up to deadline with partial-week weekly cap', () => {
+  let store = createEmptyStore();
+  // Deadline Wed 2026-12-30
+  const g = addGoal(store, { title: 'Launch', deadline: '2026-12-30' });
+  store = g.store;
+
+  // once: 1 planned
+  const tOnce = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: null,
+    title: 'Publish release',
+    type: 'once',
+    minutes: 30,
+    startDate: '2026-12-25',
+    endDate: '2026-12-25',
+    timesPerWeek: null,
+  });
+  store = tOnce.store;
+
+  // daily 25..28 = 4 planned
+  const tDaily = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: null,
+    title: 'Write tests',
+    type: 'daily',
+    minutes: 20,
+    startDate: '2026-12-25',
+    endDate: '2026-12-28',
+    timesPerWeek: null,
+  });
+  store = tDaily.store;
+
+  // weekly 5/wk starting Sat 2026-12-26 through Wed 2026-12-30:
+  // Week 1 (21..27): active Sat+Sun = 2 days -> min(5, 2) = 2 planned
+  // Week 2 (28..03): active Mon+Tue+Wed = 3 days -> min(5, 3) = 3 planned
+  const tWeekly = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: null,
+    title: 'Review code',
+    type: 'weekly',
+    minutes: 15,
+    startDate: '2026-12-26',
+    endDate: null,
+    timesPerWeek: 5,
+  });
+  store = tWeekly.store;
+
+  store = toggleTaskLog(store, tOnce.task.id, '2026-12-26').store; // 1
+  store = toggleTaskLog(store, tDaily.task.id, '2026-12-25').store; // 1
+  store = toggleTaskLog(store, tDaily.task.id, '2026-12-26').store; // 2
+  store = toggleTaskLog(store, tWeekly.task.id, '2026-12-26').store; // 1
+  store = toggleTaskLog(store, tWeekly.task.id, '2026-12-27').store; // 2
+
+  const progress = computeGoalProgress(store, g.goal);
+  // Planned: 1 (once) + 4 (daily) + 2 + 3 (weekly) = 10
+  // Completed: 1 + 2 + 2 = 5 -> 50%
+  assert.equal(progress.planned, 10);
+  assert.equal(progress.completed, 5);
+  assert.equal(progress.percent, 50);
+});
+
+test('heat-map shading distinguishes none, missed, 4 shades, weekly, and carried once', () => {
+  assert.equal(computeHeatMapShade(0, 0), 0);
+  assert.equal(computeHeatMapShade(0, 4), 0);
+  assert.equal(computeHeatMapShade(1, 4), 1);
+  assert.equal(computeHeatMapShade(2, 4), 2);
+  assert.equal(computeHeatMapShade(3, 4), 3);
+  assert.equal(computeHeatMapShade(4, 4), 4);
+
+  let store = createEmptyStore();
+  const g = addGoal(store, { title: 'Study', deadline: '2026-12-31' });
+  store = g.store;
+
+  const tOnce = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: null,
+    title: 'Submit form',
+    type: 'once',
+    minutes: 10,
+    startDate: '2026-12-24',
+    endDate: '2026-12-24',
+    timesPerWeek: null,
+  });
+  store = tOnce.store;
+
+  const tWeekly = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: null,
+    title: 'Mock interview',
+    type: 'weekly',
+    minutes: 45,
+    startDate: '2026-12-21',
+    endDate: null,
+    timesPerWeek: 2,
+  });
+  store = tWeekly.store;
+
+  // Complete carried once on 2026-12-26 and weekly on 2026-12-27
+  store = toggleTaskLog(store, tOnce.task.id, '2026-12-26').store;
+  store = toggleTaskLog(store, tWeekly.task.id, '2026-12-27').store;
+
+  const page = buildHeatMapPage(store, '2026-12-27', HEATMAP_PAGE_COUNT - 1);
+  assert.equal(page.pageCount, 3);
+  assert.equal(page.weeks.length, 18);
+
+  const flat = page.weeks.flat();
+  const dec23 = flat.find((c) => c.day === '2026-12-23')!;
+  const dec24 = flat.find((c) => c.day === '2026-12-24')!;
+  const dec25 = flat.find((c) => c.day === '2026-12-25')!;
+  const dec26 = flat.find((c) => c.day === '2026-12-26')!;
+  const dec27 = flat.find((c) => c.day === '2026-12-27')!;
+
+  // Dec 23: nothing due (weekly doesn't count unless done)
+  assert.equal(dec23.state, 'none');
+  // Dec 24: once was scheduled -> missed
+  assert.equal(dec24.state, 'missed');
+  assert.equal(dec24.dueCount, 1);
+  // Dec 25: intermediate carry-forward day -> nothing due
+  assert.equal(dec25.state, 'none');
+  // Dec 26: carried once completed -> due=1, done=1, shade=4
+  assert.equal(dec26.state, 'done');
+  assert.equal(dec26.shade, 4);
+  // Dec 27: weekly done -> due=1, done=1, shade=4
+  assert.equal(dec27.state, 'done');
+  assert.equal(dec27.shade, 4);
+
+  // Page 0 and Page 1 cover earlier 8 months (17 + 17 weeks = 34 weeks)
+  const p0 = buildHeatMapPage(store, '2026-12-27', 0);
+  const p1 = buildHeatMapPage(store, '2026-12-27', 1);
+  assert.equal(p0.weeks.length, 17);
+  assert.equal(p1.weeks.length, 17);
+  assert.ok(p0.endDay < p1.startDay);
+  assert.ok(p1.endDay < page.startDay);
+
+  // Full 12-month single slide matches the full 52-week span
+  const fullYear = buildFullYearHeatMap(store, '2026-12-27');
+  assert.equal(fullYear.pageCount, 1);
+  assert.equal(fullYear.weeks.length, 52);
+  assert.equal(fullYear.startDay, p0.startDay);
+  assert.equal(fullYear.endDay, page.endDay);
+});
+
+test('goal and task validation enforces DD/MM/YYYY and limits', () => {
+  assert.equal(validateGoalInput({ title: '  ', deadline: '2026-12-31' }), 'Title required');
+  assert.equal(
+    validateGoalInput({ title: 'Launch', deadline: '2026-02-30' }),
+    'Deadline must be DD/MM/YYYY'
+  );
+  assert.equal(
+    validateTaskInput({
+      goalId: 'g1',
+      milestoneId: null,
+      title: 'Run',
+      type: 'weekly',
+      minutes: 30,
+      startDate: '2026-12-27',
+      endDate: null,
+      timesPerWeek: 7,
+    }),
+    'Weekly target 1–6'
+  );
+  assert.equal(
+    validateTaskInput({
+      goalId: 'g1',
+      milestoneId: null,
+      title: 'Run',
+      type: 'daily',
+      minutes: 30,
+      startDate: '2026-12-27',
+      endDate: '2026-12-26',
+      timesPerWeek: null,
+    }),
+    'End date before start'
+  );
+});
+
+test('planner prompt injects all 5 fields, asks clarifying questions first, and bundles DD/MM/YYYY sample JSON', () => {
+  const prompt = buildPlannerPrompt({
+    outcome: 'Run 10k nonstop',
+    today: '2026-12-27',
+    deadline: '2027-02-28',
+    dailyMinutes: 40,
+    description: 'Beginner, can run 3k comfortably',
+  });
+
+  assert.ok(prompt.includes('Run 10k nonstop'));
+  assert.ok(prompt.includes('27/12/2026'));
+  assert.ok(prompt.includes('28/02/2027'));
+  assert.ok(prompt.includes('40 minutes per day'));
+  assert.ok(prompt.includes('Beginner, can run 3k comfortably'));
+  assert.ok(prompt.toLowerCase().includes('ask me a few short clarifying questions'));
+  assert.ok(prompt.includes('DD/MM/YYYY'));
+  assert.ok(prompt.includes('"timesPerWeek": 3'));
+
+  // Extract the bundled sample JSON straight out of the prompt to prove it validates cleanly!
+  const sampleCheck = parseAndValidatePlanText(prompt);
+  assert.equal(sampleCheck.ok, true);
+});
+
+test('plan parser accepts fenced JSON with surrounding prose and keeps HTML as plain text', () => {
+  const reply = [
+    'Sure, here is your plan:',
+    '```json',
+    JSON.stringify({
+      version: 1,
+      goal: 'Ship <script>alert(1)</script>',
+      note: 'Adjusted for weekends',
+      milestones: [
+        {
+          title: 'Setup <b>phase</b>',
+          tasks: [
+            {
+              title: 'Configure repo',
+              type: 'once',
+              minutes: 20,
+              start: '28/12/2026',
+              end: '28/12/2026',
+            },
+            {
+              title: 'Practice drills',
+              type: 'daily',
+              minutes: 25,
+              start: '28/12/2026',
+              end: '05/01/2027',
+            },
+            {
+              title: 'Review progress',
+              type: 'weekly',
+              minutes: 30,
+              start: '28/12/2026',
+              end: '15/01/2027',
+              timesPerWeek: 2,
+            },
+          ],
+        },
+      ],
+    }),
+    '```',
+    'Good luck!',
+  ].join('\n');
+
+  const res = parseAndValidatePlanText(reply);
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+  assert.equal(res.draft.goal, 'Ship <script>alert(1)</script>');
+  assert.equal(res.draft.milestones[0].tasks[0].start, '2026-12-28');
+  assert.equal(res.draft.milestones[0].tasks[2].timesPerWeek, 2);
+});
+
+test('plan validator rejects YYYY-MM-DD, bad once end date, bad weekly target, and builds fix prompt', () => {
+  const bad = JSON.stringify({
+    version: 2,
+    goal: 'Bad plan',
+    note: '',
+    milestones: [
+      {
+        title: 'M1',
+        tasks: [
+          {
+            title: 'ISO date task',
+            type: 'once',
+            minutes: 20,
+            start: '2026-12-28',
+            end: '2026-12-29',
+          },
+          {
+            title: 'Bad weekly',
+            type: 'weekly',
+            minutes: 30,
+            start: '28/12/2026',
+            end: '10/01/2027',
+            timesPerWeek: 7,
+          },
+        ],
+      },
+    ],
+  });
+
+  const res = parseAndValidatePlanText(bad);
+  assert.equal(res.ok, false);
+  if (res.ok) return;
+  assert.ok(res.errors.some((e) => e.includes('"version"')));
+  assert.ok(res.errors.some((e) => e.includes('DD/MM/YYYY')));
+  assert.ok(res.errors.some((e) => e.includes('timesPerWeek')));
+
+  const fixPrompt = buildFixPrompt(bad, res.errors, {
+    outcome: 'Finish project',
+    today: '2026-12-27',
+    deadline: '2027-01-15',
+    dailyMinutes: 45,
+    description: '',
+  });
+  assert.ok(fixPrompt.includes('Issues found:'));
+  assert.ok(fixPrompt.includes('DD/MM/YYYY'));
+  assert.ok(fixPrompt.includes('2026-12-28'));
+});
+
+test('checkDailyPlanLoad flags days over 5 tasks or over daily minute budget', () => {
+  const valid = parseAndValidatePlanText(
+    JSON.stringify({
+      version: 1,
+      goal: 'Load test',
+      note: '',
+      milestones: [
+        {
+          title: 'M1',
+          tasks: [
+            { title: 'T1', type: 'daily', minutes: 30, start: '28/12/2026', end: '29/12/2026' },
+            { title: 'T2', type: 'daily', minutes: 30, start: '28/12/2026', end: '29/12/2026' },
+          ],
+        },
+      ],
+    })
+  );
+  assert.equal(valid.ok, true);
+  if (!valid.ok) return;
+
+  const warnings = checkDailyPlanLoad(valid.draft, 45);
+  assert.equal(warnings.length, 2);
+  assert.equal(warnings[0].exceedsMinutes, true);
+  assert.equal(warnings[0].exceedsCount, false);
+});
+
+test('applyImportedPlan supports append and non-destructive replace while preserving history', () => {
+  let store = createEmptyStore();
+  const g = addGoal(store, { title: 'Learn JS', deadline: '2027-01-31' });
+  store = g.store;
+  const oldMs = addMilestone(store, g.goal.id, 'Old milestone');
+  store = oldMs.store;
+  const oldTask = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: oldMs.milestone.id,
+    title: 'Old completed task',
+    type: 'daily',
+    minutes: 15,
+    startDate: '2026-12-25',
+    endDate: '2026-12-30',
+    timesPerWeek: null,
+  });
+  store = oldTask.store;
+  store = toggleTaskLog(store, oldTask.task.id, '2026-12-26').store;
+
+  const parsed = parseAndValidatePlanText(
+    JSON.stringify({
+      version: 1,
+      goal: 'Learn JS',
+      note: 'Updated schedule',
+      milestones: [
+        {
+          title: 'Imported M1',
+          tasks: [
+            {
+              title: 'Build small app',
+              type: 'once',
+              minutes: 30,
+              start: '28/12/2026',
+              end: '28/12/2026',
+            },
+          ],
+        },
+      ],
+    })
+  );
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+
+  // Append keeps existing milestone/task and adds new milestone at order 2
+  const appended = applyImportedPlan(
+    store,
+    g.goal.id,
+    parsed.draft,
+    {
+      outcome: 'Build and deploy 2 JS apps',
+      deadline: '2027-02-15',
+      dailyMinutes: 60,
+      description: 'Comfortable with HTML/CSS',
+    },
+    'append'
+  );
+  const appendMs = appended.store.milestones.filter(
+    (m) => m.goalId === g.goal.id && m.deletedAt === null
+  );
+  assert.equal(appendMs.length, 2);
+  assert.equal(appendMs[1].order, 2);
+  assert.equal(appended.store.goals[0].outcome, 'Build and deploy 2 JS apps');
+  assert.equal(appended.store.goals[0].dailyMinutes, 60);
+  assert.equal(appended.store.goals[0].description, 'Comfortable with HTML/CSS');
+
+  // Replace soft-deletes old milestone/task while keeping past log snapshot intact
+  const replaced = applyImportedPlan(
+    store,
+    g.goal.id,
+    parsed.draft,
+    {
+      outcome: 'Build and deploy 2 JS apps',
+      deadline: '2027-02-15',
+      dailyMinutes: 60,
+      description: 'Comfortable with HTML/CSS',
+    },
+    'replace'
+  );
+  const activeMs = replaced.store.milestones.filter(
+    (m) => m.goalId === g.goal.id && m.deletedAt === null
+  );
+  assert.equal(activeMs.length, 1);
+  assert.equal(activeMs[0].order, 1);
+  assert.equal(activeMs[0].title, 'Imported M1');
+
+  const dec26 = evaluateDayActivity(replaced.store, '2026-12-26', '2026-12-27');
+  assert.equal(dec26.doneCount, 1);
+  assert.equal(dec26.doneItems[0].title, 'Old completed task');
+});
+
+test('removeTaskLogById deletes an old completion record and updates day detail + heat-map', () => {
+  let store = createEmptyStore();
+  const g = addGoal(store, { title: 'Habits', deadline: '2026-12-31' });
+  store = g.store;
+  const t = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: null,
+    title: 'Walk 30 min',
+    type: 'daily',
+    minutes: 30,
+    startDate: '2026-12-20',
+    endDate: '2026-12-31',
+    timesPerWeek: null,
+  });
+  store = t.store;
+  store = toggleTaskLog(store, t.task.id, '2026-12-24').store;
+
+  const before = evaluateDayActivity(store, '2026-12-24', '2026-12-27');
+  assert.equal(before.doneCount, 1);
+  const logId = before.doneItems[0].logId!;
+  assert.ok(logId);
+
+  const removed = removeTaskLogById(store, logId);
+  assert.equal(removed.removed, true);
+
+  const after = evaluateDayActivity(removed.store, '2026-12-24', '2026-12-27');
+  assert.equal(after.doneCount, 0);
+  assert.equal(after.missedItems.length, 1);
+
+  // Also works if the task was previously soft-deleted
+  const deletedTaskStore = softDeleteTask(store, t.task.id).store;
+  const deletedTaskAfter = removeTaskLogById(deletedTaskStore, logId);
+  assert.equal(deletedTaskAfter.removed, true);
+  assert.equal(
+    evaluateDayActivity(deletedTaskAfter.store, '2026-12-24', '2026-12-27').doneCount,
+    0
+  );
+});
+
