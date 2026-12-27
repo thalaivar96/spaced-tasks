@@ -1,4 +1,4 @@
-const CACHE_NAME = 'spaced-tasks-v0.3.0';
+const CACHE_NAME = 'spaced-tasks-v0.3.2';
 const APP_SHELL = [
   './',
   './index.html',

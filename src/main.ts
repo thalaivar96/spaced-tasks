@@ -39,8 +39,9 @@ import {
   buildTodayView,
 } from './ui/views.ts';
 
-const APP_VERSION = 'v0.3.0';
+const APP_VERSION = 'v0.3.2';
 const LAUNCH_DATE = '27/12/2026';
+const SOURCE_URL = 'https://github.com/thalaivar96/spaced-tasks';
 const HEATMAP_FULL_YEAR_KEY = 'spaced:tasks:heatmapFullYear';
 
 function readHeatmapFullYear(): boolean {
@@ -384,6 +385,7 @@ function render(): void {
       statusCode: 'H',
       version: APP_VERSION,
       launchDate: LAUNCH_DATE,
+      sourceUrl: SOURCE_URL,
       theme: currentTheme,
       onThemeChange: (nextTheme: string) => {
         currentTheme = nextTheme;

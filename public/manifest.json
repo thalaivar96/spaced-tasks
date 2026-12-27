@@ -1,7 +1,7 @@
 {
-  "id": "./",
+  "id": "spaced-task",
   "name": "SPACED / TASKS",
-  "short_name": "TASKS",
+  "short_name": "Tasks",
   "description": "Turn a goal into daily actions and track what was done.",
   "start_url": "./",
   "scope": "./",
