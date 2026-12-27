@@ -52,14 +52,36 @@ declare module '@spaced/core' {
     filledIcon?: () => SVGSVGElement;
   }
 
+  export type FloatingNavShape = 'pill' | 'spaced';
+  export type FloatingNavSurface = 'glass' | 'solid';
+
+  export interface FloatingNavBar {
+    element: HTMLElement;
+    setActive: (nextId: string) => void;
+    setShape: (nextShape: FloatingNavShape) => void;
+    setSurface: (nextSurface: FloatingNavSurface) => void;
+  }
+
   export function createFloatingNavBar(opts?: {
     items?: FloatingNavItem[];
     activeId?: string;
     ariaLabel?: string;
     useCurrentPage?: boolean;
     inline?: boolean;
+    shape?: FloatingNavShape;
+    surface?: FloatingNavSurface;
     onSelect?: (id: string) => void;
-  }): { element: HTMLElement; setActive: (nextId: string) => void };
+  }): FloatingNavBar;
+
+  export function createBottomNav(opts?: {
+    items?: FloatingNavItem[];
+    activeId?: string;
+    ariaLabel?: string;
+    useCurrentPage?: boolean;
+    shape?: FloatingNavShape;
+    surface?: FloatingNavSurface;
+    onSelect?: (id: string) => void;
+  }): HTMLElement;
 
   export function createAboutContent(opts?: {
     appTitle?: string;

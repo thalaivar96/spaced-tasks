@@ -12,11 +12,8 @@ import {
   detectIOS,
   detectStandalone,
   iconCalendar,
-  iconCalendarFilled,
   iconHome,
-  iconHomeFilled,
   iconLayers,
-  iconLayersFilled,
   iconSettings,
   mountSplash,
   readSession,
@@ -24,6 +21,7 @@ import {
   registerServiceWorker,
   showToast,
   watchInstallPrompt,
+  type FloatingNavBar,
 } from '@spaced/core';
 import { HEATMAP_PAGE_COUNT } from './domain/analytics.ts';
 import { getLogicalDay } from './domain/dates.ts';
@@ -97,6 +95,10 @@ let activeUsername: string | null = null;
 let storeCache: TasksStore | null = null;
 let importStateCache: ImportPlanState | null = null;
 let lastRouteKey: string | null = null;
+let persistentShell: { shell: HTMLElement; header: HTMLElement; main: HTMLElement } | null = null;
+let persistentDock: FloatingNavBar | null = null;
+let subShell: { shell: HTMLElement; header: HTMLElement; main: HTMLElement; key: string } | null =
+  null;
 
 function ensureUserStore(username: string): TasksStore {
   if (activeUsername !== username || !storeCache) {
@@ -269,12 +271,81 @@ function computeCurrentRouteKey(session: { username: string } | null): string {
   return route;
 }
 
+function replaceChildren(container: HTMLElement, content: HTMLElement | DocumentFragment): void {
+  while (container.firstChild) container.removeChild(container.firstChild);
+  container.appendChild(content);
+}
+
+function ensurePersistentDock(): FloatingNavBar {
+  if (!persistentDock) {
+    persistentDock = createFloatingNavBar({
+      items: [
+        { id: 'today', label: 'TODAY', icon: () => iconHome(18) },
+        { id: 'goals', label: 'GOALS', icon: () => iconLayers(18) },
+        { id: 'activity', label: 'ACTIVITY', icon: () => iconCalendar(18) },
+      ],
+      activeId: router.getRoute(),
+      useCurrentPage: true,
+      shape: 'pill',
+      surface: 'glass',
+      onSelect: (id: string) => navigateToHash(id),
+    });
+    persistentDock.element.classList.add('tasks-floating-dock');
+    persistentDock.element.hidden = true;
+    document.body.appendChild(persistentDock.element);
+  }
+  return persistentDock;
+}
+
+function ensurePersistentMainShell(): { shell: HTMLElement; header: HTMLElement; main: HTMLElement } {
+  if (!persistentShell) {
+    const settingsBtn = document.createElement('button');
+    settingsBtn.type = 'button';
+    settingsBtn.className = 'icon-btn';
+    settingsBtn.setAttribute('aria-label', 'Settings and About');
+    settingsBtn.appendChild(iconSettings());
+    settingsBtn.addEventListener('click', () => navigateToHash('about'));
+
+    persistentShell = createAppShell({
+      appName: 'TASKS',
+      actions: [settingsBtn],
+    });
+  }
+  return persistentShell;
+}
+
+function mountSubShell(
+  key: string,
+  appName: string,
+  onBack: () => void,
+  content: HTMLElement | DocumentFragment,
+  sameView: boolean
+): void {
+  const dock = ensurePersistentDock();
+  dock.element.hidden = true;
+  document.body.classList.remove('has-bottom-nav');
+
+  if (subShell && subShell.key === key && root.firstChild === subShell.shell) {
+    const savedScrollTop = sameView ? subShell.main.scrollTop : 0;
+    replaceChildren(subShell.main, content);
+    subShell.main.scrollTop = savedScrollTop;
+    return;
+  }
+
+  const nextShell = createAppShell({
+    appName,
+    onBack,
+    content,
+  });
+  subShell = { ...nextShell, key };
+  replaceChildren(root, nextShell.shell);
+  nextShell.main.scrollTop = 0;
+}
+
 function render(): void {
   const session = readSession();
   const nextRouteKey = computeCurrentRouteKey(session);
   const sameView = lastRouteKey === nextRouteKey;
-  const prevMain = sameView ? root.querySelector<HTMLElement>('.page-main') : null;
-  const savedScrollTop = prevMain ? prevMain.scrollTop : 0;
   const prevHeatmapWrap = sameView
     ? root.querySelector<HTMLElement>('.heatmap-scroll-wrap')
     : null;
@@ -283,24 +354,14 @@ function render(): void {
 
   lastRouteKey = nextRouteKey;
 
-  const restoreScroll = () => {
-    if (!sameView) return;
-    const nextMain = root.querySelector<HTMLElement>('.page-main');
-    if (nextMain && savedScrollTop > 0) {
-      nextMain.scrollTop = savedScrollTop;
-    }
-    if (savedWinScrollY > 0 && window.scrollY !== savedWinScrollY) {
-      window.scrollTo(window.scrollX, savedWinScrollY);
-    }
-  };
-
-  while (root.firstChild) root.removeChild(root.firstChild);
-
   if (!session) {
     document.body.classList.remove('is-app-view', 'has-bottom-nav');
+    if (persistentDock) persistentDock.element.hidden = true;
     activeUsername = null;
     storeCache = null;
-    root.appendChild(
+    subShell = null;
+    replaceChildren(
+      root,
       createAuthView({
         appVersion: APP_VERSION,
         onAuthenticated: () => render(),
@@ -314,7 +375,6 @@ function render(): void {
   const route = router.getRoute();
 
   if (route === 'about') {
-    document.body.classList.remove('has-bottom-nav');
     const extraPreferences: HTMLElement[] = [buildHeatmapPreferenceNode()];
     const pwaNode = buildPwaPreferenceNode();
     if (pwaNode) extraPreferences.push(pwaNode);
@@ -333,20 +393,14 @@ function render(): void {
         clearSession();
         activeUsername = null;
         storeCache = null;
+        subShell = null;
         router.navigate('today', { force: true });
         render();
       },
       extraPreferences,
     });
 
-    root.appendChild(
-      createAppShell({
-        appName: 'ABOUT',
-        onBack: () => navigateToHash('today'),
-        content: about,
-      }).shell
-    );
-    restoreScroll();
+    mountSubShell('about', 'ABOUT', () => navigateToHash('today'), about, sameView);
     return;
   }
 
@@ -362,77 +416,45 @@ function render(): void {
     const goal =
       store.goals.find((g) => g.id === goalSub.goalId && g.deletedAt === null) ?? null;
     if (goal) {
-      document.body.classList.remove('has-bottom-nav');
       if (goalSub.isImport) {
         if (!importStateCache || importStateCache.goalId !== goal.id) {
           importStateCache = createInitialImportState(goal);
         }
-        root.appendChild(
-          createAppShell({
-            appName: 'IMPORT',
-            onBack: () => {
-              importStateCache = null;
-              navigateToHash(`goals/${goal.id}`);
-            },
-            content: buildImportPlanView(ctx, goal, importStateCache),
-          }).shell
+        mountSubShell(
+          `goals/${goal.id}/import`,
+          'IMPORT',
+          () => {
+            importStateCache = null;
+            navigateToHash(`goals/${goal.id}`);
+          },
+          buildImportPlanView(ctx, goal, importStateCache),
+          sameView
         );
-        restoreScroll();
         return;
       }
       importStateCache = null;
-      root.appendChild(
-        createAppShell({
-          appName: 'GOAL',
-          onBack: () => navigateToHash('goals'),
-          content: buildGoalDetailView(ctx, goal),
-        }).shell
+      mountSubShell(
+        `goals/${goal.id}`,
+        'GOAL',
+        () => navigateToHash('goals'),
+        buildGoalDetailView(ctx, goal),
+        sameView
       );
-      restoreScroll();
       return;
     }
   } else {
     importStateCache = null;
   }
 
-  const settingsBtn = document.createElement('button');
-  settingsBtn.type = 'button';
-  settingsBtn.className = 'icon-btn';
-  settingsBtn.setAttribute('aria-label', 'Settings and About');
-  settingsBtn.appendChild(iconSettings());
-  settingsBtn.addEventListener('click', () => navigateToHash('about'));
-
-  const dock = createFloatingNavBar({
-    items: [
-      {
-        id: 'today',
-        label: 'TODAY',
-        outlineIcon: () => iconHome(18),
-        filledIcon: () => iconHomeFilled(18),
-      },
-      {
-        id: 'goals',
-        label: 'GOALS',
-        outlineIcon: () => iconLayers(18),
-        filledIcon: () => iconLayersFilled(18),
-      },
-      {
-        id: 'activity',
-        label: 'ACTIVITY',
-        outlineIcon: () => iconCalendar(18),
-        filledIcon: () => iconCalendarFilled(18),
-      },
-    ],
-    activeId: route,
-    useCurrentPage: true,
-    inline: true,
-    onSelect: (id: string) => navigateToHash(id),
-  });
-
-  const bottomBar = document.createElement('div');
-  bottomBar.className = 'tasks-bottom-bar';
-  bottomBar.appendChild(dock.element);
+  subShell = null;
+  const dock = ensurePersistentDock();
+  dock.setActive(route);
+  dock.element.hidden = false;
   document.body.classList.add('has-bottom-nav');
+
+  const mainShell = ensurePersistentMainShell();
+  const wasMainMounted = root.firstChild === mainShell.shell;
+  const savedScrollTop = sameView && wasMainMounted ? mainShell.main.scrollTop : 0;
 
   let content: HTMLElement;
   if (route === 'goals') {
@@ -462,15 +484,14 @@ function render(): void {
     content = buildTodayView(ctx);
   }
 
-  root.appendChild(
-    createAppShell({
-      appName: 'TASKS',
-      actions: [settingsBtn],
-      content,
-      bottomNav: bottomBar,
-    }).shell
-  );
-  restoreScroll();
+  replaceChildren(mainShell.main, content);
+  if (!wasMainMounted) {
+    replaceChildren(root, mainShell.shell);
+  }
+  mainShell.main.scrollTop = sameView ? savedScrollTop : 0;
+  if (sameView && savedWinScrollY > 0 && window.scrollY !== savedWinScrollY) {
+    window.scrollTo(window.scrollX, savedWinScrollY);
+  }
 }
 
 render();

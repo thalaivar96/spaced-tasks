@@ -27,12 +27,15 @@ html[data-theme='light'] {
   }
 }
 
-.tasks-bottom-bar {
-  flex-shrink: 0;
-  padding: 8px 16px max(12px, env(safe-area-inset-bottom));
-  display: flex;
-  justify-content: center;
-  background-color: var(--bg-base);
+.fnav-dock.tasks-floating-dock {
+  position: fixed;
+  left: 0;
+  right: 0;
+  margin-inline: auto;
+  transform: none;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  z-index: 30;
+  width: min(392px, calc(100% - 24px));
 }
 
 body.has-bottom-nav .toast-region {
