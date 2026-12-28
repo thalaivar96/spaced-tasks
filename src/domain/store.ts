@@ -507,3 +507,83 @@ export function removeTaskLogById(
     },
   };
 }
+
+function nextMonotonicIso(prevIso: string | undefined, nowMs: number): string {
+  const prevMs = prevIso ? Date.parse(prevIso) : NaN;
+  const targetMs = Number.isFinite(prevMs) ? Math.max(nowMs, prevMs + 1) : nowMs;
+  return new Date(targetMs).toISOString();
+}
+
+function recordChangedExceptUpdatedAt<T extends { updatedAt: string }>(a: T, b: T): boolean {
+  const aObj = a as Record<string, unknown>;
+  const bObj = b as Record<string, unknown>;
+  const keys = new Set([...Object.keys(aObj), ...Object.keys(bObj)]);
+  for (const key of keys) {
+    if (key === 'updatedAt') continue;
+    if (aObj[key] !== bObj[key]) return true;
+  }
+  return false;
+}
+
+function reconcileRecordList<T extends { id: string; updatedAt: string }>(
+  prevList: T[],
+  nextList: T[],
+  nowMs: number,
+  onMissingPrev?: (missing: T, ts: string) => T | null
+): T[] {
+  const prevMap = new Map<string, T>();
+  for (const item of prevList) prevMap.set(item.id, item);
+
+  const seenIds = new Set<string>();
+  const out = nextList.map((item) => {
+    seenIds.add(item.id);
+    const prev = prevMap.get(item.id);
+    if (!prev) return item;
+    if (recordChangedExceptUpdatedAt(prev, item) && item.updatedAt <= prev.updatedAt) {
+      return { ...item, updatedAt: nextMonotonicIso(prev.updatedAt, nowMs) };
+    }
+    return item;
+  });
+
+  if (onMissingPrev) {
+    for (const prev of prevList) {
+      if (!seenIds.has(prev.id)) {
+        const replacement = onMissingPrev(prev, nextMonotonicIso(prev.updatedAt, nowMs));
+        if (replacement) out.push(replacement);
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Reconcile a local commit against the previous store so UNDO snapshots
+ * always win Last-Write-Wins (LWW) sync against older remote records.
+ */
+export function reconcileStoreCommit(
+  prev: TasksStore | null,
+  next: TasksStore,
+  now: Date = new Date()
+): TasksStore {
+  if (!prev) return next;
+  const nowMs = now.getTime();
+  return {
+    ...next,
+    goals: reconcileRecordList(prev.goals, next.goals, nowMs),
+    milestones: reconcileRecordList(prev.milestones, next.milestones, nowMs),
+    tasks: reconcileRecordList(prev.tasks, next.tasks, nowMs),
+    logs: reconcileRecordList(prev.logs, next.logs, nowMs, (missingLog, ts) =>
+      missingLog.undoneAt === null
+        ? {
+            ...missingLog,
+            undoneAt: ts,
+            updatedAt: ts,
+          }
+        : {
+            ...missingLog,
+            updatedAt: missingLog.updatedAt >= ts ? missingLog.updatedAt : ts,
+          }
+    ),
+  };
+}

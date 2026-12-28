@@ -20,12 +20,23 @@ import {
   readTheme,
   registerServiceWorker,
   showToast,
+  THEME_DARK,
+  THEME_LIGHT,
   watchInstallPrompt,
   type FloatingNavBar,
 } from '@spaced/core';
 import { HEATMAP_PAGE_COUNT } from './domain/analytics.ts';
-import { getLogicalDay } from './domain/dates.ts';
-import { loadTasksStore, saveTasksStore } from './domain/store.ts';
+import { formatDayTimeDDMMYYYY, getLogicalDay } from './domain/dates.ts';
+import { loadTasksStore, reconcileStoreCommit, saveTasksStore } from './domain/store.ts';
+import {
+  isCloudSyncEnabled,
+  mergeTasksStores,
+  readPrefsUpdatedAt,
+  savePrefsUpdatedAt,
+  setCloudSyncEnabled,
+  syncUserSession,
+  type TasksPreferences,
+} from './domain/sync.ts';
 import type { GoalStatus, TasksStore } from './domain/types.ts';
 import {
   buildImportPlanView,
@@ -39,7 +50,7 @@ import {
   buildTodayView,
 } from './ui/views.ts';
 
-const APP_VERSION = 'v0.3.2';
+const APP_VERSION = 'v0.4.0';
 const LAUNCH_DATE = '27/12/2026';
 const SOURCE_URL = 'https://github.com/thalaivar96/spaced-tasks';
 const HEATMAP_FULL_YEAR_KEY = 'spaced:tasks:heatmapFullYear';
@@ -90,6 +101,7 @@ watchInstallPrompt({
 
 let goalsFilter: GoalStatus = 'active';
 let heatmapFullYear = readHeatmapFullYear();
+let cloudSyncEnabled = isCloudSyncEnabled();
 let activityPageIndex = HEATMAP_PAGE_COUNT - 1; // Latest 4 months (page 3/3)
 let selectedActivityDay = getLogicalDay();
 let activeUsername: string | null = null;
@@ -101,6 +113,13 @@ let persistentDock: FloatingNavBar | null = null;
 let subShell: { shell: HTMLElement; header: HTMLElement; main: HTMLElement; key: string } | null =
   null;
 
+let syncInFlight: Promise<void> | null = null;
+let syncQueued = false;
+let syncDebounceTimer: number | null = null;
+let lastSyncError: string | null = null;
+let initialSyncUsername: string | null = null;
+let lastVisibilitySyncMs = 0;
+
 function ensureUserStore(username: string): TasksStore {
   if (activeUsername !== username || !storeCache) {
     activeUsername = username;
@@ -109,10 +128,161 @@ function ensureUserStore(username: string): TasksStore {
   return storeCache;
 }
 
+function getLocalPreferences(username: string): TasksPreferences {
+  return {
+    theme: currentTheme === THEME_LIGHT ? 'light' : 'dark',
+    heatmapFullYear,
+    updatedAt: readPrefsUpdatedAt(username),
+  };
+}
+
 function commitUserStore(username: string, next: TasksStore): void {
+  const prev = ensureUserStore(username);
+  const reconciled = reconcileStoreCommit(prev, next);
   activeUsername = username;
-  storeCache = next;
-  saveTasksStore(username, next);
+  storeCache = reconciled;
+  saveTasksStore(username, reconciled);
+  if (cloudSyncEnabled) {
+    scheduleCloudSync(username, 650);
+  }
+}
+
+function cancelPendingCloudSync(): void {
+  if (syncDebounceTimer !== null) {
+    window.clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = null;
+  }
+  syncQueued = false;
+}
+
+function scheduleCloudSync(username: string, delayMs = 650): void {
+  if (!cloudSyncEnabled) return;
+  if (syncDebounceTimer !== null) {
+    window.clearTimeout(syncDebounceTimer);
+  }
+  syncDebounceTimer = window.setTimeout(() => {
+    syncDebounceTimer = null;
+    void runCloudSync(username, { manual: false });
+  }, delayMs);
+}
+
+async function runCloudSync(
+  username: string,
+  { manual = false }: { manual?: boolean } = {}
+): Promise<boolean> {
+  if (!cloudSyncEnabled) {
+    if (manual) showToast('Sync disabled');
+    return false;
+  }
+
+  const session = readSession();
+  if (!session || session.username !== username) {
+    return false;
+  }
+
+  if (syncInFlight) {
+    syncQueued = true;
+    await syncInFlight;
+    return lastSyncError === null;
+  }
+
+  let overallOk = false;
+  const runPromise = (async () => {
+    const localSnapshot = ensureUserStore(username);
+    const localPrefs = getLocalPreferences(username);
+
+    const res = await syncUserSession({
+      username,
+      localStore: localSnapshot,
+      localPrefs,
+    });
+
+    const latestSession = readSession();
+    if (!latestSession || latestSession.username !== username) {
+      return;
+    }
+
+    let shouldRerender = false;
+
+    if (res.prefsResult.ok) {
+      if (res.prefsResult.changedLocal) {
+        const nextTheme = res.prefsResult.prefs.theme === 'light' ? THEME_LIGHT : THEME_DARK;
+        if (nextTheme !== currentTheme) {
+          currentTheme = applyTheme(nextTheme);
+          shouldRerender = true;
+        }
+        if (res.prefsResult.prefs.heatmapFullYear !== heatmapFullYear) {
+          heatmapFullYear = res.prefsResult.prefs.heatmapFullYear;
+          saveHeatmapFullYear(heatmapFullYear);
+          shouldRerender = true;
+        }
+      }
+      if (res.prefsResult.prefs.updatedAt) {
+        savePrefsUpdatedAt(username, res.prefsResult.prefs.updatedAt);
+      }
+    }
+
+    const latestLocal = ensureUserStore(username);
+    const postMerge = mergeTasksStores(latestLocal, res.storeResult.store);
+    const nextSyncedAt = res.storeResult.syncedAt ?? latestLocal.lastSyncedAt;
+    const mergedStore: TasksStore = {
+      ...postMerge.merged,
+      lastSyncedAt: nextSyncedAt,
+    };
+
+    if (postMerge.changedLocal || mergedStore.lastSyncedAt !== latestLocal.lastSyncedAt) {
+      activeUsername = username;
+      storeCache = mergedStore;
+      saveTasksStore(username, mergedStore);
+    }
+
+    if (postMerge.changedRemote) {
+      syncQueued = true;
+    }
+
+    if (postMerge.changedLocal) {
+      shouldRerender = true;
+    }
+
+    lastSyncError = res.ok ? null : res.error ?? 'No connection';
+    overallOk = res.ok;
+
+    const currentRoute = router.getRoute();
+    const goalSub = currentRoute === 'goals' ? getGoalSubRouteFromHash() : null;
+    const editingImport = Boolean(goalSub?.isImport);
+    const sheetOpen = Boolean(document.querySelector('.sheet-backdrop'));
+
+    if ((shouldRerender || currentRoute === 'about') && !sheetOpen && !editingImport) {
+      render();
+    }
+  })();
+
+  syncInFlight = runPromise;
+  if (router.getRoute() === 'about') {
+    render();
+  }
+
+  try {
+    await runPromise;
+  } finally {
+    syncInFlight = null;
+  }
+
+  if (manual) {
+    showToast(overallOk ? 'Synced' : lastSyncError ?? 'No connection');
+  }
+
+  if (syncQueued && cloudSyncEnabled) {
+    syncQueued = false;
+    const latestSession = readSession();
+    if (latestSession && latestSession.username === username) {
+      scheduleCloudSync(username, 250);
+    }
+  } else if (router.getRoute() === 'about') {
+    render();
+  }
+
+  return overallOk;
 }
 
 function getGoalSubRouteFromHash(): { goalId: string; isImport: boolean } | null {
@@ -146,9 +316,22 @@ window.addEventListener('hashchange', () => {
   render();
 });
 
+window.addEventListener('online', () => {
+  const session = readSession();
+  if (session && cloudSyncEnabled) {
+    void runCloudSync(session.username, { manual: false });
+  }
+});
+
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     render();
+    const session = readSession();
+    const nowMs = Date.now();
+    if (session && cloudSyncEnabled && nowMs - lastVisibilitySyncMs > 5000) {
+      lastVisibilitySyncMs = nowMs;
+      void runCloudSync(session.username, { manual: false });
+    }
   }
 });
 
@@ -215,7 +398,7 @@ function buildPwaPreferenceNode(): HTMLElement | null {
   return null;
 }
 
-function buildHeatmapPreferenceNode(): HTMLElement {
+function buildHeatmapPreferenceNode(username: string): HTMLElement {
   const wrap = document.createElement('div');
   wrap.className = 'pref-row-group';
 
@@ -244,8 +427,12 @@ function buildHeatmapPreferenceNode(): HTMLElement {
   switchBtn.addEventListener('click', () => {
     heatmapFullYear = !heatmapFullYear;
     saveHeatmapFullYear(heatmapFullYear);
+    savePrefsUpdatedAt(username, new Date().toISOString());
     stateLabel.textContent = heatmapFullYear ? 'ON' : 'OFF';
     switchBtn.setAttribute('aria-checked', String(heatmapFullYear));
+    if (cloudSyncEnabled) {
+      scheduleCloudSync(username, 350);
+    }
   });
 
   meta.append(stateLabel, switchBtn);
@@ -256,6 +443,84 @@ function buildHeatmapPreferenceNode(): HTMLElement {
   note.textContent = 'Show all 12 months in one slide instead of 3 pages.';
 
   wrap.append(row, note);
+  return wrap;
+}
+
+function buildCloudSyncPreferenceNode(username: string, store: TasksStore): HTMLElement {
+  const wrap = document.createElement('div');
+  wrap.className = 'pref-row-group';
+
+  const row = document.createElement('div');
+  row.className = 'theme-toggle-row';
+  const key = document.createElement('span');
+  key.className = 'meta-key';
+  key.textContent = 'CLOUD SYNC';
+
+  const meta = document.createElement('div');
+  meta.className = 'theme-toggle-meta';
+  const stateLabel = document.createElement('span');
+  stateLabel.className = 'theme-toggle-state mono';
+  stateLabel.textContent = cloudSyncEnabled ? 'ON' : 'OFF';
+
+  const switchBtn = document.createElement('button');
+  switchBtn.type = 'button';
+  switchBtn.className = 'switch';
+  switchBtn.setAttribute('role', 'switch');
+  switchBtn.setAttribute('aria-checked', String(cloudSyncEnabled));
+  switchBtn.setAttribute('aria-label', 'Sync tasks with Firestore and preferences with RTDB');
+  const thumb = document.createElement('span');
+  thumb.className = 'switch-thumb';
+  switchBtn.appendChild(thumb);
+
+  switchBtn.addEventListener('click', () => {
+    cloudSyncEnabled = !cloudSyncEnabled;
+    setCloudSyncEnabled(cloudSyncEnabled);
+    if (cloudSyncEnabled) {
+      void runCloudSync(username, { manual: false });
+    } else {
+      cancelPendingCloudSync();
+    }
+    render();
+  });
+
+  meta.append(stateLabel, switchBtn);
+  row.append(key, meta);
+
+  const note = document.createElement('p');
+  note.className = 'pref-note';
+  note.textContent = 'Firestore for tasks & goals · RTDB for preferences.';
+
+  const statusRow = document.createElement('div');
+  statusRow.className = 'meta-row';
+  const statusKey = document.createElement('span');
+  statusKey.className = 'meta-key';
+  statusKey.textContent = 'LAST SYNCED';
+  const statusVal = document.createElement('span');
+  statusVal.className = 'meta-val mono';
+  if (!cloudSyncEnabled) {
+    statusVal.textContent = 'OFF';
+  } else if (syncInFlight) {
+    statusVal.textContent = 'SYNCING...';
+  } else if (lastSyncError && !store.lastSyncedAt) {
+    statusVal.textContent = lastSyncError.toUpperCase();
+  } else if (store.lastSyncedAt) {
+    const formatted = formatDayTimeDDMMYYYY(store.lastSyncedAt);
+    statusVal.textContent = lastSyncError ? `${formatted} (${lastSyncError.toUpperCase()})` : formatted;
+  } else {
+    statusVal.textContent = 'NEVER';
+  }
+  statusRow.append(statusKey, statusVal);
+
+  const syncBtn = document.createElement('button');
+  syncBtn.type = 'button';
+  syncBtn.className = 'btn btn-outline btn-full';
+  syncBtn.textContent = syncInFlight ? 'SYNCING...' : 'SYNC NOW';
+  syncBtn.disabled = !cloudSyncEnabled || Boolean(syncInFlight);
+  syncBtn.addEventListener('click', () => {
+    void runCloudSync(username, { manual: true });
+  });
+
+  wrap.append(row, note, statusRow, syncBtn);
   return wrap;
 }
 
@@ -356,11 +621,14 @@ function render(): void {
   lastRouteKey = nextRouteKey;
 
   if (!session) {
+    cancelPendingCloudSync();
     document.body.classList.remove('is-app-view', 'has-bottom-nav');
     if (persistentDock) persistentDock.element.hidden = true;
     activeUsername = null;
     storeCache = null;
     subShell = null;
+    initialSyncUsername = null;
+    lastSyncError = null;
     replaceChildren(
       root,
       createAuthView({
@@ -373,10 +641,18 @@ function render(): void {
 
   document.body.classList.add('is-app-view');
   const store = ensureUserStore(session.username);
+  if (cloudSyncEnabled && initialSyncUsername !== session.username) {
+    initialSyncUsername = session.username;
+    lastVisibilitySyncMs = Date.now();
+    void runCloudSync(session.username, { manual: false });
+  }
   const route = router.getRoute();
 
   if (route === 'about') {
-    const extraPreferences: HTMLElement[] = [buildHeatmapPreferenceNode()];
+    const extraPreferences: HTMLElement[] = [
+      buildHeatmapPreferenceNode(session.username),
+      buildCloudSyncPreferenceNode(session.username, store),
+    ];
     const pwaNode = buildPwaPreferenceNode();
     if (pwaNode) extraPreferences.push(pwaNode);
 
@@ -389,13 +665,20 @@ function render(): void {
       theme: currentTheme,
       onThemeChange: (nextTheme: string) => {
         currentTheme = nextTheme;
+        savePrefsUpdatedAt(session.username, new Date().toISOString());
+        if (cloudSyncEnabled) {
+          scheduleCloudSync(session.username, 350);
+        }
       },
       username: session.username,
       onLogout: () => {
+        cancelPendingCloudSync();
         clearSession();
         activeUsername = null;
         storeCache = null;
         subShell = null;
+        initialSyncUsername = null;
+        lastSyncError = null;
         router.navigate('today', { force: true });
         render();
       },

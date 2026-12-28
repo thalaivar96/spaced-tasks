@@ -137,3 +137,9 @@ export function formatTime12HourFromISO(iso: string): string {
   const mins = pad2(d.getMinutes());
   return `${hours}:${mins} ${period}`;
 }
+
+export function formatDayTimeDDMMYYYY(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '--/--/---- · --:--';
+  return `${formatDayDDMMYYYY(formatLocalDateYYYYMMDD(d))} · ${formatTime12HourFromISO(iso)}`;
+}

@@ -29,6 +29,7 @@ import {
   addMilestone,
   addTask,
   createEmptyStore,
+  reconcileStoreCommit,
   removeTaskLogById,
   softDeleteTask,
   toggleTaskLog,
@@ -36,6 +37,14 @@ import {
   validateGoalInput,
   validateTaskInput,
 } from '../src/domain/store.ts';
+import {
+  decodeFirestoreTasksStore,
+  encodeFirestoreTasksStore,
+  isCloudSyncEnabled,
+  mergeTasksStores,
+  syncPreferencesWithRtdb,
+  syncTasksStoreWithFirestore,
+} from '../src/domain/sync.ts';
 
 test('4 AM day cutoff counts 1:00 AM and 3:59 AM as previous day, 4:00 AM as new day', () => {
   assert.equal(getLogicalDay(new Date(2026, 11, 28, 1, 0, 0)), '2026-12-27');
@@ -627,5 +636,228 @@ test('removeTaskLogById deletes an old completion record and updates day detail 
     evaluateDayActivity(deletedTaskAfter.store, '2026-12-24', '2026-12-27').doneCount,
     0
   );
+});
+
+test('Firestore REST encode/decode round-trips goals, outcome fields, milestones, tasks, and logs', () => {
+  const t1 = new Date('2026-12-28T09:00:00.000Z');
+  let store = createEmptyStore();
+  const g = addGoal(
+    store,
+    {
+      title: 'Launch SPACED',
+      deadline: '2027-01-31',
+      outcome: 'Ship v1',
+      dailyMinutes: 45,
+      description: 'Solo evening build',
+    },
+    t1
+  );
+  store = g.store;
+  const m = addMilestone(store, g.goal.id, 'Phase 4', t1);
+  store = m.store;
+  const task = addTask(
+    store,
+    {
+      goalId: g.goal.id,
+      milestoneId: m.milestone.id,
+      title: 'Write sync layer',
+      type: 'weekly',
+      minutes: 30,
+      startDate: '2026-12-28',
+      endDate: '2027-01-15',
+      timesPerWeek: 4,
+    },
+    t1
+  );
+  store = task.store;
+  store = toggleTaskLog(store, task.task.id, '2026-12-28', t1).store;
+
+  const encoded = encodeFirestoreTasksStore(store, t1);
+  const decoded = decodeFirestoreTasksStore(encoded);
+  assert.ok(decoded);
+  assert.equal(decoded.goals.length, 1);
+  assert.equal(decoded.goals[0].outcome, 'Ship v1');
+  assert.equal(decoded.goals[0].dailyMinutes, 45);
+  assert.equal(decoded.goals[0].description, 'Solo evening build');
+  assert.equal(decoded.milestones[0].title, 'Phase 4');
+  assert.equal(decoded.tasks[0].timesPerWeek, 4);
+  assert.equal(decoded.logs.length, 1);
+  assert.equal(decoded.logs[0].taskTitleSnapshot, 'Write sync layer');
+});
+
+test('mergeTasksStores merges offline edits across two devices by updatedAt LWW', () => {
+  const tEarly = new Date('2026-12-28T08:00:00.000Z');
+  const tLater = new Date('2026-12-28T09:00:00.000Z');
+
+  let base = createEmptyStore();
+  const g1 = addGoal(base, { title: 'Goal A', deadline: '2027-01-15' }, tEarly);
+  base = g1.store;
+  const task1 = addTask(
+    base,
+    {
+      goalId: g1.goal.id,
+      milestoneId: null,
+      title: 'Daily task',
+      type: 'daily',
+      minutes: 20,
+      startDate: '2026-12-28',
+      endDate: null,
+      timesPerWeek: null,
+    },
+    tEarly
+  );
+  base = task1.store;
+
+  // Device A ticks task1 offline at tLater
+  const deviceA = toggleTaskLog(base, task1.task.id, '2026-12-28', tLater).store;
+
+  // Device B adds a second goal offline at tLater
+  const g2 = addGoal(base, { title: 'Goal B', deadline: '2027-02-01' }, tLater);
+  const deviceB = g2.store;
+
+  const merged = mergeTasksStores(deviceA, deviceB);
+  assert.equal(merged.changedLocal, true);
+  assert.equal(merged.changedRemote, true);
+  assert.equal(merged.merged.goals.length, 2);
+  assert.equal(merged.merged.logs.length, 1);
+});
+
+test('reconcileStoreCommit ensures UNDO snapshot beats previously synced log via newer tombstone', () => {
+  const t1 = new Date('2026-12-28T08:00:00.000Z');
+  const t2 = new Date('2026-12-28T08:01:00.000Z');
+  const tUndo = new Date('2026-12-28T08:02:00.000Z');
+
+  let store = createEmptyStore();
+  const g = addGoal(store, { title: 'Focus', deadline: '2027-01-10' }, t1);
+  store = g.store;
+  const t = addTask(
+    store,
+    {
+      goalId: g.goal.id,
+      milestoneId: null,
+      title: 'Meditate',
+      type: 'daily',
+      minutes: 10,
+      startDate: '2026-12-28',
+      endDate: null,
+      timesPerWeek: null,
+    },
+    t1
+  );
+  store = t.store;
+
+  // User ticks at t2 -> pushed to cloud
+  const ticked = toggleTaskLog(store, t.task.id, '2026-12-28', t2);
+  const cloudCopy = ticked.store;
+
+  // User hits UNDO restoring snapshot -> reconciled before saving
+  const reconciled = reconcileStoreCommit(ticked.store, ticked.snapshot, tUndo);
+  assert.equal(getTodaySummary(reconciled, '2026-12-28').doneCount, 0);
+
+  // Merging with stale cloudCopy keeps undone state because tombstone has tUndo > t2
+  const merged = mergeTasksStores(reconciled, cloudCopy);
+  assert.equal(getTodaySummary(merged.merged, '2026-12-28').doneCount, 0);
+  assert.equal(merged.changedRemote, true);
+});
+
+test('syncTasksStoreWithFirestore pushes on 404, merges on 200, and returns No connection offline', async () => {
+  const t1 = new Date('2026-12-28T08:00:00.000Z');
+  const t2 = new Date('2026-12-28T09:00:00.000Z');
+
+  let local = createEmptyStore();
+  const g1 = addGoal(local, { title: 'Local Goal', deadline: '2027-01-20' }, t1);
+  local = g1.store;
+
+  // 1. Remote 404 -> pushes local via PATCH
+  const calls1: string[] = [];
+  const mock404Fetch = (async (_url: string, init?: RequestInit) => {
+    calls1.push(String(init?.method ?? 'GET'));
+    if ((init?.method ?? 'GET') === 'GET') {
+      return new Response(JSON.stringify({ error: { code: 404 } }), { status: 404 });
+    }
+    return new Response(JSON.stringify({ name: 'ok' }), { status: 200 });
+  }) as typeof fetch;
+
+  const res1 = await syncTasksStoreWithFirestore('alice', local, {
+    fetchImpl: mock404Fetch,
+    now: t1,
+  });
+  assert.equal(res1.ok, true);
+  assert.equal(res1.pushedRemote, true);
+  assert.deepEqual(calls1, ['GET', 'PATCH']);
+  assert.equal(res1.store.lastSyncedAt, t1.toISOString());
+
+  // 2. Remote 200 with newer remote goal -> merges without overwriting local
+  let remoteOnly = createEmptyStore();
+  remoteOnly = addGoal(remoteOnly, { title: 'Remote Goal', deadline: '2027-02-10' }, t2).store;
+  const remoteDoc = encodeFirestoreTasksStore(remoteOnly, t2);
+
+  const mock200Fetch = (async (_url: string, init?: RequestInit) => {
+    if ((init?.method ?? 'GET') === 'GET') {
+      return new Response(JSON.stringify(remoteDoc), { status: 200 });
+    }
+    return new Response(JSON.stringify({ name: 'ok' }), { status: 200 });
+  }) as typeof fetch;
+
+  const res2 = await syncTasksStoreWithFirestore('alice', local, {
+    fetchImpl: mock200Fetch,
+    now: t2,
+  });
+  assert.equal(res2.ok, true);
+  assert.equal(res2.changedLocal, true);
+  assert.equal(res2.pushedRemote, true);
+  assert.equal(res2.store.goals.length, 2);
+
+  // 3. Offline network failure -> returns No connection and preserves local store
+  const mockOfflineFetch = (async () => {
+    throw new Error('offline');
+  }) as typeof fetch;
+  const res3 = await syncTasksStoreWithFirestore('alice', local, {
+    fetchImpl: mockOfflineFetch,
+    now: t2,
+  });
+  assert.equal(res3.ok, false);
+  assert.equal(res3.error, 'No connection');
+  assert.equal(res3.store.goals[0].title, 'Local Goal');
+});
+
+test('syncPreferencesWithRtdb pulls remote prefs on new device and pushes local updates', async () => {
+  assert.equal(isCloudSyncEnabled(), true);
+
+  let storedRemote: unknown = {
+    theme: 'light',
+    heatmapFullYear: true,
+    updatedAt: '2026-12-28T08:00:00.000Z',
+  };
+
+  const mockRtdb = (async (_url: string, init?: RequestInit) => {
+    if ((init?.method ?? 'GET') === 'PUT') {
+      storedRemote = JSON.parse(String(init?.body ?? 'null'));
+    }
+    return new Response(JSON.stringify(storedRemote), { status: 200 });
+  }) as typeof fetch;
+
+  // Fresh device (updatedAt: null) adopts remote light theme + full-year heatmap
+  const pullRes = await syncPreferencesWithRtdb(
+    'alice',
+    { theme: 'dark', heatmapFullYear: false, updatedAt: null },
+    { fetchImpl: mockRtdb }
+  );
+  assert.equal(pullRes.ok, true);
+  assert.equal(pullRes.changedLocal, true);
+  assert.equal(pullRes.pushedRemote, false);
+  assert.equal(pullRes.prefs.theme, 'light');
+  assert.equal(pullRes.prefs.heatmapFullYear, true);
+
+  // Newer local toggle pushes update back to RTDB
+  const pushRes = await syncPreferencesWithRtdb(
+    'alice',
+    { theme: 'dark', heatmapFullYear: false, updatedAt: '2026-12-28T09:00:00.000Z' },
+    { fetchImpl: mockRtdb }
+  );
+  assert.equal(pushRes.ok, true);
+  assert.equal(pushRes.pushedRemote, true);
+  assert.equal((storedRemote as { theme: string }).theme, 'dark');
+  assert.equal((storedRemote as { heatmapFullYear: boolean }).heatmapFullYear, false);
 });
 

@@ -1,0 +1,28 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "accounts": {
+      "$username": {
+        "tasks": {
+          "prefs": {
+            ".read": "$username.matches(/^[a-z0-9_-]{3,20}$/)",
+            ".write": "$username.matches(/^[a-z0-9_-]{3,20}$/) && newData.hasChildren(['theme', 'heatmapFullYear', 'updatedAt'])",
+            "theme": {
+              ".validate": "newData.val() === 'dark' || newData.val() === 'light'"
+            },
+            "heatmapFullYear": {
+              ".validate": "newData.isBoolean()"
+            },
+            "updatedAt": {
+              ".validate": "newData.isString() && newData.val().length >= 10 && newData.val().length <= 40"
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        }
+      }
+    }
+  }
+}

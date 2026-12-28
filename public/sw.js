@@ -1,4 +1,4 @@
-const CACHE_NAME = 'spaced-tasks-v0.3.2';
+const CACHE_NAME = 'spaced-tasks-v0.4.0';
 const APP_SHELL = [
   './',
   './index.html',
@@ -41,7 +41,8 @@ self.addEventListener('fetch', (event) => {
 
   if (
     url.hostname === 'firestore.googleapis.com' ||
-    url.hostname.includes('firebasedatabase.app')
+    url.hostname.includes('firebasedatabase.app') ||
+    url.hostname.includes('firebaseio.com')
   ) {
     return;
   }
