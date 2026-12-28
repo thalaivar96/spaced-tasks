@@ -34,8 +34,13 @@ import {
   updateTask,
 } from '../domain/store.ts';
 import type { Goal, GoalProgress, GoalStatus, Milestone, Task, TasksStore } from '../domain/types.ts';
-import { iconCheck, iconEdit, iconTrash } from './icons.ts';
-import { openGoalSheet, openMilestoneSheet, openTaskSheet } from './modals.ts';
+import { iconCheck, iconEdit, iconGemini, iconTrash } from './icons.ts';
+import {
+  openConfirmDeleteSheet,
+  openGoalSheet,
+  openMilestoneSheet,
+  openTaskSheet,
+} from './modals.ts';
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -397,38 +402,47 @@ export function buildGoalDetailView(ctx: ViewContext, goal: Goal): HTMLElement {
   const delGoalBtn = el('button', 'btn btn-outline btn-chip btn-danger-outline', 'DELETE');
   delGoalBtn.type = 'button';
   delGoalBtn.addEventListener('click', () => {
-    const res = softDeleteGoal(ctx.getStore(), goal.id);
-    ctx.commitStore(res.store);
-    ctx.navigate('goals');
-    showToast('Goal deleted', {
-      actionLabel: 'UNDO',
-      onAction: () => {
-        ctx.commitStore(res.snapshot);
-        ctx.navigate(`goals/${goal.id}`);
+    openConfirmDeleteSheet({
+      title: 'DELETE GOAL',
+      message: `Delete goal "${goal.title}" and all its milestones and tasks?`,
+      onConfirm: () => {
+        const res = softDeleteGoal(ctx.getStore(), goal.id);
+        ctx.commitStore(res.store);
+        ctx.navigate('goals');
+        showToast('Goal deleted', {
+          actionLabel: 'UNDO',
+          onAction: () => {
+            ctx.commitStore(res.snapshot);
+            ctx.navigate(`goals/${goal.id}`);
+          },
+        });
       },
     });
   });
 
   const hasStructure = milestones.length > 0 || tasks.length > 0;
-  const importPlanBtn = el(
+  const createPlanBtn = el(
     'button',
-    `btn ${hasStructure ? 'btn-outline' : 'btn-primary'} btn-chip`,
-    'IMPORT PLAN'
+    `btn ${hasStructure ? 'btn-outline' : 'btn-primary'} btn-chip`
   );
-  importPlanBtn.type = 'button';
-  importPlanBtn.addEventListener('click', () => {
+  createPlanBtn.type = 'button';
+  createPlanBtn.appendChild(iconGemini(14));
+  createPlanBtn.appendChild(document.createTextNode('CREATE PLAN'));
+  createPlanBtn.addEventListener('click', () => {
     ctx.navigate(`goals/${goal.id}/import`);
   });
 
   if (hasStructure) {
-    const replanBtn = el('button', 'btn btn-primary btn-chip', 'REPLAN');
+    const replanBtn = el('button', 'btn btn-primary btn-chip');
     replanBtn.type = 'button';
+    replanBtn.appendChild(iconGemini(14));
+    replanBtn.appendChild(document.createTextNode('REPLAN'));
     replanBtn.addEventListener('click', () => {
       ctx.navigate(`goals/${goal.id}/replan`);
     });
-    actions.append(editGoalBtn, archiveBtn, delGoalBtn, importPlanBtn, replanBtn);
+    actions.append(editGoalBtn, archiveBtn, delGoalBtn, createPlanBtn, replanBtn);
   } else {
-    actions.append(editGoalBtn, archiveBtn, delGoalBtn, importPlanBtn);
+    actions.append(editGoalBtn, archiveBtn, delGoalBtn, createPlanBtn);
   }
   head.appendChild(actions);
   root.appendChild(head);
@@ -521,14 +535,20 @@ export function buildGoalDetailView(ctx: ViewContext, goal: Goal): HTMLElement {
     delBtn.setAttribute('aria-label', `Delete ${task.title}`);
     delBtn.appendChild(iconTrash(16));
     delBtn.addEventListener('click', () => {
-      const res = softDeleteTask(ctx.getStore(), task.id);
-      ctx.commitStore(res.store);
-      ctx.rerender();
-      showToast('Task deleted', {
-        actionLabel: 'UNDO',
-        onAction: () => {
-          ctx.commitStore(res.snapshot);
+      openConfirmDeleteSheet({
+        title: 'DELETE TASK',
+        message: `Delete task "${task.title}"? Past activity history stays intact.`,
+        onConfirm: () => {
+          const res = softDeleteTask(ctx.getStore(), task.id);
+          ctx.commitStore(res.store);
           ctx.rerender();
+          showToast('Task deleted', {
+            actionLabel: 'UNDO',
+            onAction: () => {
+              ctx.commitStore(res.snapshot);
+              ctx.rerender();
+            },
+          });
         },
       });
     });
@@ -609,14 +629,20 @@ export function buildGoalDetailView(ctx: ViewContext, goal: Goal): HTMLElement {
     delMsBtn.setAttribute('aria-label', `Delete ${ms.title}`);
     delMsBtn.appendChild(iconTrash(16));
     delMsBtn.addEventListener('click', () => {
-      const res = softDeleteMilestone(ctx.getStore(), ms.id);
-      ctx.commitStore(res.store);
-      ctx.rerender();
-      showToast('Milestone deleted', {
-        actionLabel: 'UNDO',
-        onAction: () => {
-          ctx.commitStore(res.snapshot);
+      openConfirmDeleteSheet({
+        title: 'DELETE MILESTONE',
+        message: `Delete milestone "${ms.title}"? Its tasks stay direct to the goal.`,
+        onConfirm: () => {
+          const res = softDeleteMilestone(ctx.getStore(), ms.id);
+          ctx.commitStore(res.store);
           ctx.rerender();
+          showToast('Milestone deleted', {
+            actionLabel: 'UNDO',
+            onAction: () => {
+              ctx.commitStore(res.snapshot);
+              ctx.rerender();
+            },
+          });
         },
       });
     });
@@ -899,15 +925,21 @@ export function buildActivityView(
         );
         delBtn.appendChild(iconTrash(14));
         delBtn.addEventListener('click', () => {
-          const res = removeTaskLogById(ctx.getStore(), logId);
-          if (!res.removed) return;
-          ctx.commitStore(res.store);
-          ctx.rerender();
-          showToast('Log deleted', {
-            actionLabel: 'UNDO',
-            onAction: () => {
-              ctx.commitStore(res.snapshot);
+          openConfirmDeleteSheet({
+            title: 'DELETE LOG',
+            message: `Delete completion record for "${item.title}" on ${formatDayDDMMYYYY(detail.day)}?`,
+            onConfirm: () => {
+              const res = removeTaskLogById(ctx.getStore(), logId);
+              if (!res.removed) return;
+              ctx.commitStore(res.store);
               ctx.rerender();
+              showToast('Log deleted', {
+                actionLabel: 'UNDO',
+                onAction: () => {
+                  ctx.commitStore(res.snapshot);
+                  ctx.rerender();
+                },
+              });
             },
           });
         });

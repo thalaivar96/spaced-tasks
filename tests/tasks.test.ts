@@ -11,11 +11,14 @@ import {
 import {
   applyImportedPlan,
   buildFixPrompt,
+  buildGeminiGenerationPayload,
+  buildGeminiQuestionsPayload,
   buildGoalReplanSummary,
   buildPlannerPrompt,
   buildReplanPrompt,
   checkDailyPlanLoad,
   parseAndValidatePlanText,
+  parseAndValidateQuestionsJson,
 } from '../src/domain/plan.ts';
 import {
   formatDateInputAutoSlash,
@@ -1024,5 +1027,92 @@ test('reconcileStoreCommit tombstones undone replanned milestones/tasks so stale
   assert.equal(activeMs[0].title, 'Outline');
   assert.equal(merged.changedRemote, true);
 });
+
+test('parseAndValidateQuestionsJson enforces at least 4 clarifying questions and normalizes items', () => {
+  const tooFew = parseAndValidateQuestionsJson(
+    JSON.stringify({
+      questions: [
+        { id: 'q1', question: 'Current level?', placeholder: 'Beginner' },
+        { id: 'q2', question: 'Busy days?', placeholder: 'Wednesdays' },
+        { id: 'q3', question: 'Preferred time?', placeholder: 'Mornings' },
+      ],
+    })
+  );
+  assert.equal(tooFew.ok, false);
+
+  const valid = parseAndValidateQuestionsJson(
+    JSON.stringify({
+      questions: [
+        { id: 'q1', question: 'What is your current pace?', placeholder: 'e.g. 5k in 30m' },
+        { id: 'q2', question: 'Which days are busy?', placeholder: 'e.g. Tue/Thu' },
+        { id: 'q3', question: 'Any equipment limits?', placeholder: 'e.g. Treadmill only' },
+        { id: 'q4', question: 'Preferred session length?', placeholder: 'e.g. 25 min' },
+      ],
+    })
+  );
+  assert.equal(valid.ok, true);
+  if (!valid.ok) return;
+  assert.equal(valid.questions.length, 4);
+  assert.equal(valid.questions[0].id, 'q1');
+  assert.equal(valid.questions[3].question, 'Preferred session length?');
+});
+
+test('buildGeminiQuestionsPayload & buildGeminiGenerationPayload wrap Q&A pairs, additional details, and DD/MM/YYYY dates cleanly', () => {
+  let store = createEmptyStore();
+  const g = addGoal(store, { title: 'Learn Piano', deadline: '2027-02-01' });
+  store = g.store;
+  const ms = addMilestone(store, g.goal.id, 'Chords');
+  store = ms.store;
+  store = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: ms.milestone.id,
+    title: 'Practice C major scale',
+    type: 'daily',
+    minutes: 15,
+    startDate: '2026-12-26',
+    endDate: '2027-01-10',
+    timesPerWeek: null,
+  }).store;
+
+  const summary = buildGoalReplanSummary(store, store.goals[0], '2026-12-28');
+  const qPayload = buildGeminiQuestionsPayload(
+    {
+      outcome: 'Play 3 pop songs smoothly',
+      today: '2026-12-28',
+      deadline: '2027-02-01',
+      dailyMinutes: 30,
+      description: 'Have a 61-key keyboard',
+    },
+    summary
+  );
+  assert.equal(qPayload.mode, 'replan');
+  assert.equal(qPayload.goal.today, '28/12/2026');
+  assert.equal(qPayload.goal.deadline, '01/02/2027');
+  assert.equal(qPayload.replanContext?.goalTitle, 'Learn Piano');
+
+  const genPayload = buildGeminiGenerationPayload(
+    {
+      outcome: 'Play 3 pop songs smoothly',
+      today: '2026-12-28',
+      deadline: '2027-02-01',
+      dailyMinutes: 30,
+      description: 'Have a 61-key keyboard',
+    },
+    [
+      { id: 'q1', question: 'Which songs?', answer: 'Calm acoustic ballads' },
+      { id: 'q2', question: 'Busy days?', answer: 'Fridays are busy' },
+      { id: 'q3', question: 'Sight reading?', answer: 'Beginner' },
+      { id: 'q4', question: 'Practice slot?', answer: 'Evenings after 8 PM' },
+    ],
+    'Keep Sunday light for fun jamming',
+    summary
+  );
+
+  assert.equal(genPayload.clarifyingQuestionsAndAnswers.length, 4);
+  assert.equal(genPayload.clarifyingQuestionsAndAnswers[1].answer, 'Fridays are busy');
+  assert.equal(genPayload.additionalDetails, 'Keep Sunday light for fun jamming');
+  assert.equal(genPayload.replanContext?.milestones[0].tasks[0].start, '26/12/2026');
+});
+
 
 

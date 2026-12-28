@@ -34,3 +34,18 @@ export function iconTrash(size = 16): SVGSVGElement {
     size
   );
 }
+
+export function iconGemini(size = 15): SVGSVGElement {
+  return makeSvg(
+    [
+      {
+        tag: 'path',
+        attrs: {
+          d: 'M12 2.5L14.5 9.5L21.5 12L14.5 14.5L12 21.5L9.5 14.5L2.5 12L9.5 9.5Z',
+        },
+      },
+    ],
+    size
+  );
+}
+

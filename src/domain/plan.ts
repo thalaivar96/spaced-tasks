@@ -84,6 +84,62 @@ export interface GoalReplanSummary {
   directTasks: GoalReplanTaskSummary[];
 }
 
+export interface PlanQuestionItem {
+  id: string;
+  question: string;
+  placeholder: string;
+}
+
+export interface PlanQuestionAnswerPair {
+  id: string;
+  question: string;
+  answer: string;
+}
+
+export interface GeminiPlanGenerationPayload {
+  mode: PlanPromptKind;
+  goal: {
+    outcome: string;
+    today: string; // DD/MM/YYYY
+    deadline: string; // DD/MM/YYYY
+    dailyMinutes: number;
+    description: string;
+  };
+  replanContext: {
+    goalTitle: string;
+    savedDeadline: string; // DD/MM/YYYY
+    progress: GoalProgress;
+    last14Days: {
+      completed: number;
+      missed: number;
+      overdueOneOff: number;
+    };
+    milestones: Array<{
+      title: string;
+      tasks: Array<{
+        title: string;
+        type: TaskType;
+        minutes: number;
+        start: string;
+        end: string | null;
+        timesPerWeek: number | null;
+        status: string;
+      }>;
+    }>;
+    directTasks: Array<{
+      title: string;
+      type: TaskType;
+      minutes: number;
+      start: string;
+      end: string | null;
+      timesPerWeek: number | null;
+      status: string;
+    }>;
+  } | null;
+  clarifyingQuestionsAndAnswers: PlanQuestionAnswerPair[];
+  additionalDetails: string;
+}
+
 export interface PlanLoadWarning {
   day: string; // canonical YYYY-MM-DD
   taskCount: number;
@@ -689,11 +745,144 @@ export function extractJsonObject(
   }
 
   try {
-    return { ok: true, value: JSON.parse(candidate) };
+  return { ok: true, value: JSON.parse(candidate) };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Syntax error';
     return { ok: false, error: `Invalid JSON syntax: ${msg}` };
   }
+}
+
+export function buildReplanContextJson(
+  summary: GoalReplanSummary | null | undefined
+): GeminiPlanGenerationPayload['replanContext'] {
+  if (!summary) return null;
+  const mapTask = (t: GoalReplanTaskSummary) => ({
+    title: t.title,
+    type: t.type,
+    minutes: t.minutes,
+    start: formatDayDDMMYYYY(t.startDate),
+    end: t.endDate ? formatDayDDMMYYYY(t.endDate) : null,
+    timesPerWeek: t.timesPerWeek,
+    status: t.statusLabel,
+  });
+
+  return {
+    goalTitle: summary.goalTitle,
+    savedDeadline: formatDayDDMMYYYY(summary.deadline),
+    progress: summary.progress,
+    last14Days: {
+      completed: summary.recent14dDone,
+      missed: summary.recent14dMissed,
+      overdueOneOff: summary.overdueOnceCount,
+    },
+    milestones: summary.milestones.map((ms) => ({
+      title: ms.title,
+      tasks: ms.tasks.map(mapTask),
+    })),
+    directTasks: summary.directTasks.map(mapTask),
+  };
+}
+
+export function buildGeminiQuestionsPayload(
+  input: PlanPromptInput,
+  summary?: GoalReplanSummary | null
+): {
+  mode: PlanPromptKind;
+  goal: GeminiPlanGenerationPayload['goal'];
+  replanContext: GeminiPlanGenerationPayload['replanContext'];
+} {
+  return {
+    mode: summary ? 'replan' : 'new',
+    goal: {
+      outcome: input.outcome.trim(),
+      today: formatDayDDMMYYYY(input.today),
+      deadline: formatDayDDMMYYYY(input.deadline),
+      dailyMinutes: Math.round(input.dailyMinutes),
+      description: input.description.trim() || 'Not specified.',
+    },
+    replanContext: buildReplanContextJson(summary),
+  };
+}
+
+export function buildGeminiGenerationPayload(
+  input: PlanPromptInput,
+  qaPairs: PlanQuestionAnswerPair[],
+  additionalDetails: string,
+  summary?: GoalReplanSummary | null
+): GeminiPlanGenerationPayload {
+  return {
+    mode: summary ? 'replan' : 'new',
+    goal: {
+      outcome: input.outcome.trim(),
+      today: formatDayDDMMYYYY(input.today),
+      deadline: formatDayDDMMYYYY(input.deadline),
+      dailyMinutes: Math.round(input.dailyMinutes),
+      description: input.description.trim() || 'Not specified.',
+    },
+    replanContext: buildReplanContextJson(summary),
+    clarifyingQuestionsAndAnswers: qaPairs.map((pair, idx) => ({
+      id: pair.id.trim() || `q${idx + 1}`,
+      question: pair.question.trim(),
+      answer: pair.answer.trim(),
+    })),
+    additionalDetails: additionalDetails.trim(),
+  };
+}
+
+export function parseAndValidateQuestionsJson(
+  rawOrObj: unknown,
+  minCount = 4
+): { ok: true; questions: PlanQuestionItem[] } | { ok: false; error: string } {
+  let value: unknown = rawOrObj;
+  if (typeof rawOrObj === 'string') {
+    const extracted = extractJsonObject(rawOrObj);
+    if (!extracted.ok) {
+      return { ok: false, error: extracted.error };
+    }
+    value = extracted.value;
+  }
+
+  if (!isPlainObject(value) || !Array.isArray(value.questions)) {
+    return { ok: false, error: 'Questions JSON must contain a "questions" array.' };
+  }
+
+  const questions: PlanQuestionItem[] = [];
+  value.questions.forEach((rawItem, idx) => {
+    if (typeof rawItem === 'string') {
+      const qText = rawItem.trim();
+      if (qText) {
+        questions.push({
+          id: `q${idx + 1}`,
+          question: qText,
+          placeholder: 'Your answer...',
+        });
+      }
+      return;
+    }
+
+    if (!isPlainObject(rawItem)) return;
+    const qText = typeof rawItem.question === 'string' ? rawItem.question.trim() : '';
+    if (!qText) return;
+    const idRaw = typeof rawItem.id === 'string' && rawItem.id.trim() ? rawItem.id.trim() : `q${idx + 1}`;
+    const placeholderRaw =
+      typeof rawItem.placeholder === 'string' && rawItem.placeholder.trim()
+        ? rawItem.placeholder.trim()
+        : 'Your answer...';
+    questions.push({
+      id: idRaw,
+      question: qText,
+      placeholder: placeholderRaw,
+    });
+  });
+
+  if (questions.length < minCount) {
+    return {
+      ok: false,
+      error: `Expected at least ${minCount} clarifying questions (got ${questions.length}).`,
+    };
+  }
+
+  return { ok: true, questions };
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {

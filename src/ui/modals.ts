@@ -391,3 +391,41 @@ export function openTaskSheet({
     panel.appendChild(form);
   });
 }
+
+export function openConfirmDeleteSheet({
+  title = 'CONFIRM DELETE',
+  message,
+  confirmLabel = 'DELETE',
+  onConfirm,
+}: {
+  title?: string;
+  message: string;
+  confirmLabel?: string;
+  onConfirm: () => void;
+}): void {
+  openSheet(title, (close, panel) => {
+    const body = el('div', 'sheet-form');
+    const msgEl = el('p', 'confirm-delete-msg', message);
+    const actions = el('div', 'sheet-actions');
+
+    const cancelBtn = el('button', 'btn btn-outline btn-compact', 'CANCEL');
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', close);
+
+    const confirmBtn = el(
+      'button',
+      'btn btn-outline btn-compact btn-danger-outline',
+      confirmLabel
+    );
+    confirmBtn.type = 'button';
+    confirmBtn.addEventListener('click', () => {
+      close();
+      onConfirm();
+    });
+
+    actions.append(cancelBtn, confirmBtn);
+    body.append(msgEl, actions);
+    panel.appendChild(body);
+  });
+}
+

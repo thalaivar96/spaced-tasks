@@ -1056,3 +1056,67 @@ body.has-bottom-nav .toast-region {
   overflow-wrap: anywhere;
 }
 
+.kicker-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+}
+
+.kicker-row svg,
+.btn svg,
+.segmented-item svg {
+  flex-shrink: 0;
+}
+
+.segmented-item {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.ai-qa-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ai-question-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  background-color: var(--bg-surface);
+}
+
+.ai-question-header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.ai-question-num {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.ai-question-text {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.confirm-delete-msg {
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+

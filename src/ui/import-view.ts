@@ -8,6 +8,8 @@ import {
 import {
   applyImportedPlan,
   buildFixPrompt,
+  buildGeminiGenerationPayload,
+  buildGeminiQuestionsPayload,
   buildGoalReplanSummary,
   buildPlannerPrompt,
   buildReplanPrompt,
@@ -20,9 +22,12 @@ import {
   type PlanImportMode,
   type PlanPromptInput,
   type PlanPromptKind,
+  type PlanQuestionAnswerPair,
+  type PlanQuestionItem,
 } from '../domain/plan.ts';
 import type { Goal, TaskType } from '../domain/types.ts';
-import { iconTrash } from './icons.ts';
+import { iconGemini, iconTrash } from './icons.ts';
+import { openConfirmDeleteSheet } from './modals.ts';
 import type { ViewContext } from './views.ts';
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -78,19 +83,31 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+export type PlanEngineMode = 'gemini' | 'manual';
+
 export interface ImportPlanState {
   goalId: string;
   promptKind: PlanPromptKind;
   routePromptKind: PlanPromptKind;
+  engineMode: PlanEngineMode;
   outcome: string;
   todayRaw: string;
   deadlineRaw: string;
   dailyMinutesRaw: string;
   description: string;
+  // Experimental Gemini AI interactive Q&A state
+  questionsLoading: boolean;
+  questions: PlanQuestionItem[];
+  answers: Record<string, string>;
+  additionalDetails: string;
+  generatingPlan: boolean;
+  aiError: string | null;
+  // Manual prompt + paste state
   showPromptText: boolean;
   pasteRaw: string;
   errors: string[];
   showFixPromptText: boolean;
+  // Shared editable preview state
   draft: PlanDraft | null;
   mode: PlanImportMode;
   previewErrors: string[];
@@ -106,11 +123,18 @@ export function createInitialImportState(
     goalId: goal.id,
     promptKind,
     routePromptKind: promptKind,
+    engineMode: 'gemini',
     outcome: goal.outcome ?? goal.title,
     todayRaw: formatDayDDMMYYYY(logicalToday),
     deadlineRaw: formatDayDDMMYYYY(safeDeadline),
     dailyMinutesRaw: String(goal.dailyMinutes ?? 45),
     description: goal.description ?? '',
+    questionsLoading: false,
+    questions: [],
+    answers: {},
+    additionalDetails: '',
+    generatingPlan: false,
+    aiError: null,
     showPromptText: false,
     pasteRaw: '',
     errors: [],
@@ -153,7 +177,13 @@ export function buildImportPlanView(
 
   // Goal context header
   const head = el('section', 'detail-head');
-  head.appendChild(el('span', 'summary-kicker', isReplan ? 'REPLAN GOAL' : 'IMPORT PLAN'));
+  const kickerRow = el('div', 'kicker-row');
+  kickerRow.appendChild(iconGemini(13));
+  kickerRow.appendChild(
+    el('span', 'summary-kicker', isReplan ? 'REPLAN · EXPERIMENTAL AI' : 'CREATE PLAN · EXPERIMENTAL AI')
+  );
+  head.appendChild(kickerRow);
+
   head.appendChild(el('h1', 'detail-title', goal.title));
   head.appendChild(
     el(
@@ -175,6 +205,7 @@ export function buildImportPlanView(
       if (state.promptKind === 'new') return;
       state.promptKind = 'new';
       if (!state.draft) state.mode = 'append';
+      state.aiError = null;
       ctx.rerender();
     });
 
@@ -188,20 +219,51 @@ export function buildImportPlanView(
       if (state.promptKind === 'replan') return;
       state.promptKind = 'replan';
       if (!state.draft) state.mode = 'replace';
+      state.aiError = null;
       ctx.rerender();
     });
 
     kindSeg.append(newPlanBtn, replanBtn);
     head.appendChild(kindSeg);
   }
+
+  // Gemini AI vs Manual JSON mode switch
+  const engineSeg = el('div', 'segmented-control');
+  const geminiModeBtn = el(
+    'button',
+    `segmented-item${state.engineMode === 'gemini' ? ' is-active' : ''}`
+  );
+  geminiModeBtn.type = 'button';
+  geminiModeBtn.appendChild(iconGemini(12));
+  geminiModeBtn.appendChild(document.createTextNode('GEMINI AI'));
+  geminiModeBtn.addEventListener('click', () => {
+    if (state.engineMode === 'gemini') return;
+    state.engineMode = 'gemini';
+    ctx.rerender();
+  });
+
+  const manualModeBtn = el(
+    'button',
+    `segmented-item${state.engineMode === 'manual' ? ' is-active' : ''}`,
+    'MANUAL JSON'
+  );
+  manualModeBtn.type = 'button';
+  manualModeBtn.addEventListener('click', () => {
+    if (state.engineMode === 'manual') return;
+    state.engineMode = 'manual';
+    ctx.rerender();
+  });
+
+  engineSeg.append(geminiModeBtn, manualModeBtn);
+  head.appendChild(engineSeg);
   root.appendChild(head);
 
   /* =========================================================================
-   * STEP 1: INTERACTIVE PROMPT BUILDER
+   * STEP 1: GOAL DETAILS FORM
    * ========================================================================= */
   const promptSec = el('section', 'import-section');
   promptSec.appendChild(
-    el('h2', 'section-label', isReplan ? '01. BUILD REPLAN PROMPT' : '01. BUILD PROMPT')
+    el('h2', 'section-label', isReplan ? '01. GOAL & PROGRESS' : '01. GOAL DETAILS')
   );
 
   if (replanSummary) {
@@ -247,7 +309,7 @@ export function buildImportPlanView(
           el(
             'span',
             'replan-task-item mono',
-            `+${allTaskSummaries.length - shown.length} MORE TASKS IN PROMPT`
+            `+${allTaskSummaries.length - shown.length} MORE TASKS INCLUDED`
           )
         );
       }
@@ -340,19 +402,8 @@ export function buildImportPlanView(
   });
   descGroup.append(descLabel, descInput);
 
-  const promptActions = el('div', 'import-actions-row');
-  const copyPromptBtn = el('button', 'btn btn-primary btn-compact', 'COPY PROMPT');
-  copyPromptBtn.type = 'button';
-
-  const viewPromptBtn = el(
-    'button',
-    'btn btn-outline btn-compact',
-    state.showPromptText ? 'HIDE PROMPT' : 'VIEW PROMPT'
-  );
-  viewPromptBtn.type = 'button';
-
   const promptPreviewWrap = el('div', 'import-code-wrap');
-  promptPreviewWrap.hidden = !state.showPromptText;
+  promptPreviewWrap.hidden = state.engineMode !== 'manual' || !state.showPromptText;
   const promptPreviewTa = el('textarea', 'field-textarea mono import-code-ta');
   promptPreviewTa.readOnly = true;
   promptPreviewTa.rows = 10;
@@ -364,7 +415,7 @@ export function buildImportPlanView(
   }
 
   function syncPromptTextarea() {
-    if (!state.showPromptText) return;
+    if (state.engineMode !== 'manual' || !state.showPromptText) return;
     const input = readPromptInputFromState(state);
     const err = validatePlanPromptInput(input);
     if (err) {
@@ -375,38 +426,114 @@ export function buildImportPlanView(
     }
   }
 
-  copyPromptBtn.addEventListener('click', async () => {
-    const input = readPromptInputFromState(state);
-    const err = validatePlanPromptInput(input);
-    if (err) {
-      formErr.textContent = err;
-      formErr.hidden = false;
-      return;
-    }
-    const prompt = generatePromptText(input);
-    const copied = await copyText(prompt);
-    if (copied) {
-      showToast('Copied');
-    } else {
-      state.showPromptText = true;
-      promptPreviewWrap.hidden = false;
-      viewPromptBtn.textContent = 'HIDE PROMPT';
-      promptPreviewTa.value = prompt;
-      promptPreviewTa.focus();
-      promptPreviewTa.select();
-      showToast('Select and copy prompt');
-    }
-  });
+  const promptActions = el('div', 'import-actions-row');
 
-  viewPromptBtn.addEventListener('click', () => {
-    state.showPromptText = !state.showPromptText;
-    promptPreviewWrap.hidden = !state.showPromptText;
-    viewPromptBtn.textContent = state.showPromptText ? 'HIDE PROMPT' : 'VIEW PROMPT';
+  if (state.engineMode === 'gemini') {
+    const askBtn = el('button', 'btn btn-primary btn-compact');
+    askBtn.type = 'button';
+    askBtn.disabled = state.questionsLoading || state.generatingPlan;
+    askBtn.appendChild(iconGemini(14));
+    askBtn.appendChild(
+      document.createTextNode(
+        state.questionsLoading
+          ? 'ASKING GEMINI...'
+          : state.questions.length > 0
+            ? 'REFRESH QUESTIONS'
+            : 'ASK QUESTIONS'
+      )
+    );
+    askBtn.addEventListener('click', async () => {
+      const input = readPromptInputFromState(state);
+      const err = validatePlanPromptInput(input);
+      if (err) {
+        formErr.textContent = err;
+        formErr.hidden = false;
+        return;
+      }
+
+      state.questionsLoading = true;
+      state.aiError = null;
+      ctx.rerender();
+
+      try {
+        const res = await fetch('./api/plan/questions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(buildGeminiQuestionsPayload(input, replanSummary)),
+        });
+        const data = (await res.json().catch(() => null)) as
+          | { questions?: PlanQuestionItem[]; error?: string }
+          | null;
+
+        if (!res.ok || !data || !Array.isArray(data.questions) || data.questions.length < 4) {
+          throw new Error(
+            data?.error || `Could not get clarifying questions (HTTP ${res.status}).`
+          );
+        }
+
+        const nextAnswers: Record<string, string> = {};
+        for (const q of data.questions) {
+          nextAnswers[q.id] = state.answers[q.id] ?? '';
+        }
+        state.questions = data.questions;
+        state.answers = nextAnswers;
+        state.aiError = null;
+      } catch (fetchErr) {
+        const msg =
+          fetchErr instanceof Error ? fetchErr.message : 'Unable to reach Gemini service.';
+        state.aiError = msg;
+      } finally {
+        state.questionsLoading = false;
+        ctx.rerender();
+      }
+    });
+
+    promptActions.appendChild(askBtn);
+  } else {
+    const copyPromptBtn = el('button', 'btn btn-primary btn-compact', 'COPY PROMPT');
+    copyPromptBtn.type = 'button';
+
+    const viewPromptBtn = el(
+      'button',
+      'btn btn-outline btn-compact',
+      state.showPromptText ? 'HIDE PROMPT' : 'VIEW PROMPT'
+    );
+    viewPromptBtn.type = 'button';
+
+    copyPromptBtn.addEventListener('click', async () => {
+      const input = readPromptInputFromState(state);
+      const err = validatePlanPromptInput(input);
+      if (err) {
+        formErr.textContent = err;
+        formErr.hidden = false;
+        return;
+      }
+      const prompt = generatePromptText(input);
+      const copied = await copyText(prompt);
+      if (copied) {
+        showToast('Copied');
+      } else {
+        state.showPromptText = true;
+        promptPreviewWrap.hidden = false;
+        viewPromptBtn.textContent = 'HIDE PROMPT';
+        promptPreviewTa.value = prompt;
+        promptPreviewTa.focus();
+        promptPreviewTa.select();
+        showToast('Select and copy prompt');
+      }
+    });
+
+    viewPromptBtn.addEventListener('click', () => {
+      state.showPromptText = !state.showPromptText;
+      promptPreviewWrap.hidden = !state.showPromptText;
+      viewPromptBtn.textContent = state.showPromptText ? 'HIDE PROMPT' : 'VIEW PROMPT';
+      syncPromptTextarea();
+    });
+
     syncPromptTextarea();
-  });
+    promptActions.append(copyPromptBtn, viewPromptBtn);
+  }
 
-  syncPromptTextarea();
-  promptActions.append(copyPromptBtn, viewPromptBtn);
   promptSec.append(
     outcomeGroup,
     datesRow,
@@ -419,110 +546,263 @@ export function buildImportPlanView(
   root.appendChild(promptSec);
 
   /* =========================================================================
-   * STEP 2: PASTE AI REPLY & VALIDATE (Plain Text Only)
+   * STEP 2: GEMINI QUESTIONS & ANSWERS OR MANUAL JSON PASTE
    * ========================================================================= */
-  const pasteSec = el('section', 'import-section');
-  pasteSec.appendChild(el('h2', 'section-label', '02. PASTE AI REPLY'));
+  if (state.engineMode === 'gemini') {
+    const qaSec = el('section', 'import-section');
+    qaSec.appendChild(el('h2', 'section-label', '02. CLARIFYING QUESTIONS'));
 
-  const pasteHint = el(
-    'p',
-    'import-hint',
-    'Paste the JSON reply (code fences or extra text are accepted). Nothing is saved until IMPORT.'
-  );
+    if (state.aiError) {
+      const aiErrBox = el('div', 'import-error-box');
+      aiErrBox.setAttribute('role', 'alert');
+      aiErrBox.appendChild(el('h3', 'import-error-title', 'GEMINI REQUEST ISSUE'));
+      aiErrBox.appendChild(el('p', 'import-error-item', state.aiError));
+      const errActions = el('div', 'import-actions-row');
+      const switchManualBtn = el('button', 'btn btn-outline btn-compact', 'SWITCH TO MANUAL JSON');
+      switchManualBtn.type = 'button';
+      switchManualBtn.addEventListener('click', () => {
+        state.engineMode = 'manual';
+        ctx.rerender();
+      });
+      errActions.appendChild(switchManualBtn);
+      aiErrBox.appendChild(errActions);
+      qaSec.appendChild(aiErrBox);
+    }
 
-  const pasteTa = el('textarea', 'field-textarea mono import-code-ta');
-  pasteTa.id = 'imp-paste';
-  pasteTa.rows = 7;
-  pasteTa.placeholder = '{ "version": 1, "goal": "...", "milestones": [ ... ] }';
-  pasteTa.setAttribute('aria-label', 'AI reply JSON');
-  pasteTa.value = state.pasteRaw;
-  pasteTa.addEventListener('input', () => {
-    state.pasteRaw = pasteTa.value;
-  });
+    if (state.questions.length === 0) {
+      qaSec.appendChild(
+        el(
+          'p',
+          'import-hint',
+          state.questionsLoading
+            ? 'Generating at least 4 clarifying questions for your schedule...'
+            : 'Tap ASK QUESTIONS above so Gemini can ask targeted clarifying questions before generating your schedule.'
+        )
+      );
+    } else {
+      const qList = el('div', 'ai-qa-list');
+      state.questions.forEach((q, idx) => {
+        const card = el('div', 'ai-question-card');
+        const qHead = el('div', 'ai-question-header');
+        qHead.appendChild(
+          el('span', 'ai-question-num mono', `Q${String(idx + 1).padStart(2, '0')}`)
+        );
+        const qLabel = el('label', 'ai-question-text', q.question);
+        qLabel.setAttribute('for', `imp-qa-${idx}`);
+        qHead.appendChild(qLabel);
 
-  const pasteActions = el('div', 'import-actions-row');
-  const previewBtn = el('button', 'btn btn-primary btn-compact', 'PREVIEW PLAN');
-  previewBtn.type = 'button';
-  previewBtn.addEventListener('click', () => {
-    const result = parseAndValidatePlanText(state.pasteRaw);
-    if (!result.ok) {
-      state.errors = result.errors;
+        const ansTa = el('textarea', 'field-textarea');
+        ansTa.id = `imp-qa-${idx}`;
+        ansTa.rows = 2;
+        ansTa.placeholder = q.placeholder || 'Your answer...';
+        ansTa.value = state.answers[q.id] ?? '';
+        ansTa.disabled = state.generatingPlan;
+        ansTa.addEventListener('input', () => {
+          state.answers[q.id] = ansTa.value;
+        });
+
+        card.append(qHead, ansTa);
+        qList.appendChild(card);
+      });
+      qaSec.appendChild(qList);
+
+      const extraGroup = el('div', 'field-group');
+      const extraLabel = el('label', 'field-label', 'ANY OTHER DETAILS / CONSTRAINTS (OPTIONAL)');
+      extraLabel.setAttribute('for', 'imp-extra-details');
+      const extraInput = el('textarea', 'field-textarea');
+      extraInput.id = 'imp-extra-details';
+      extraInput.rows = 3;
+      extraInput.placeholder = 'Busy weekdays, preferred rest days, tools, or anything else...';
+      extraInput.value = state.additionalDetails;
+      extraInput.disabled = state.generatingPlan;
+      extraInput.addEventListener('input', () => {
+        state.additionalDetails = extraInput.value;
+      });
+      extraGroup.append(extraLabel, extraInput);
+      qaSec.appendChild(extraGroup);
+
+      const genActions = el('div', 'import-actions-row');
+      const generateBtn = el('button', 'btn btn-primary btn-compact');
+      generateBtn.type = 'button';
+      generateBtn.disabled = state.generatingPlan || state.questionsLoading;
+      generateBtn.appendChild(iconGemini(14));
+      generateBtn.appendChild(
+        document.createTextNode(state.generatingPlan ? 'GENERATING...' : 'GENERATE')
+      );
+      generateBtn.addEventListener('click', async () => {
+        const input = readPromptInputFromState(state);
+        const err = validatePlanPromptInput(input);
+        if (err) {
+          formErr.textContent = err;
+          formErr.hidden = false;
+          return;
+        }
+
+        const qaPairs: PlanQuestionAnswerPair[] = state.questions.map((q) => ({
+          id: q.id,
+          question: q.question,
+          answer: state.answers[q.id] ?? '',
+        }));
+        const payload = buildGeminiGenerationPayload(
+          input,
+          qaPairs,
+          state.additionalDetails,
+          replanSummary
+        );
+
+        state.generatingPlan = true;
+        state.aiError = null;
+        ctx.rerender();
+
+        try {
+          const res = await fetch('./api/plan/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = (await res.json().catch(() => null)) as
+            | { draft?: PlanDraft; error?: string }
+            | null;
+
+          if (!res.ok || !data?.draft) {
+            throw new Error(
+              data?.error || `Failed to generate plan (HTTP ${res.status}).`
+            );
+          }
+
+          state.draft = data.draft;
+          state.errors = [];
+          state.previewErrors = [];
+          state.aiError = null;
+          showToast('Plan ready');
+        } catch (fetchErr) {
+          state.aiError =
+            fetchErr instanceof Error ? fetchErr.message : 'Unable to reach Gemini service.';
+        } finally {
+          state.generatingPlan = false;
+          ctx.rerender();
+        }
+      });
+
+      const resetQaBtn = el('button', 'btn btn-outline btn-compact', 'CLEAR ANSWERS');
+      resetQaBtn.type = 'button';
+      resetQaBtn.disabled = state.generatingPlan;
+      resetQaBtn.addEventListener('click', () => {
+        state.answers = {};
+        state.additionalDetails = '';
+        state.aiError = null;
+        ctx.rerender();
+      });
+
+      genActions.append(generateBtn, resetQaBtn);
+      qaSec.appendChild(genActions);
+    }
+
+    root.appendChild(qaSec);
+  } else {
+    const pasteSec = el('section', 'import-section');
+    pasteSec.appendChild(el('h2', 'section-label', '02. PASTE AI REPLY'));
+
+    const pasteHint = el(
+      'p',
+      'import-hint',
+      'Paste the JSON reply (code fences or extra text are accepted). Nothing is saved until save.'
+    );
+
+    const pasteTa = el('textarea', 'field-textarea mono import-code-ta');
+    pasteTa.id = 'imp-paste';
+    pasteTa.rows = 7;
+    pasteTa.placeholder = '{ "version": 1, "goal": "...", "milestones": [ ... ] }';
+    pasteTa.setAttribute('aria-label', 'AI reply JSON');
+    pasteTa.value = state.pasteRaw;
+    pasteTa.addEventListener('input', () => {
+      state.pasteRaw = pasteTa.value;
+    });
+
+    const pasteActions = el('div', 'import-actions-row');
+    const previewBtn = el('button', 'btn btn-primary btn-compact', 'PREVIEW PLAN');
+    previewBtn.type = 'button';
+    previewBtn.addEventListener('click', () => {
+      const result = parseAndValidatePlanText(state.pasteRaw);
+      if (!result.ok) {
+        state.errors = result.errors;
+        state.draft = null;
+        state.previewErrors = [];
+        state.showFixPromptText = false;
+      } else {
+        state.errors = [];
+        state.showFixPromptText = false;
+        state.draft = result.draft;
+        state.previewErrors = [];
+      }
+      ctx.rerender();
+    });
+
+    const clearBtn = el('button', 'btn btn-outline btn-compact', 'CLEAR');
+    clearBtn.type = 'button';
+    clearBtn.disabled = !state.pasteRaw && !state.draft && state.errors.length === 0;
+    clearBtn.addEventListener('click', () => {
+      state.pasteRaw = '';
+      state.errors = [];
       state.draft = null;
       state.previewErrors = [];
       state.showFixPromptText = false;
-    } else {
-      state.errors = [];
-      state.showFixPromptText = false;
-      state.draft = result.draft;
-      state.previewErrors = [];
-    }
-    ctx.rerender();
-  });
-
-  const clearBtn = el('button', 'btn btn-outline btn-compact', 'CLEAR');
-  clearBtn.type = 'button';
-  clearBtn.disabled = !state.pasteRaw && !state.draft && state.errors.length === 0;
-  clearBtn.addEventListener('click', () => {
-    state.pasteRaw = '';
-    state.errors = [];
-    state.draft = null;
-    state.previewErrors = [];
-    state.showFixPromptText = false;
-    ctx.rerender();
-  });
-
-  pasteActions.append(previewBtn, clearBtn);
-  pasteSec.append(pasteHint, pasteTa, pasteActions);
-
-  // Invalid plan panel with COPY FIX PROMPT
-  if (state.errors.length > 0) {
-    const errBox = el('div', 'import-error-box');
-    errBox.setAttribute('role', 'alert');
-    errBox.appendChild(el('h3', 'import-error-title', 'INVALID PLAN'));
-
-    const errList = el('ul', 'import-error-list');
-    for (const msg of state.errors) {
-      errList.appendChild(el('li', 'import-error-item', msg));
-    }
-    errBox.appendChild(errList);
-
-    const fixActions = el('div', 'import-actions-row');
-    const copyFixBtn = el('button', 'btn btn-outline btn-compact', 'COPY FIX PROMPT');
-    copyFixBtn.type = 'button';
-
-    const fixTaWrap = el('div', 'import-code-wrap');
-    fixTaWrap.hidden = !state.showFixPromptText;
-    const fixTa = el('textarea', 'field-textarea mono import-code-ta');
-    fixTa.readOnly = true;
-    fixTa.rows = 8;
-    fixTa.setAttribute('aria-label', 'Fix prompt');
-    fixTaWrap.appendChild(fixTa);
-
-    copyFixBtn.addEventListener('click', async () => {
-      const promptInput = readPromptInputFromState(state);
-      const fixPrompt = buildFixPrompt(state.pasteRaw, state.errors, promptInput);
-      const copied = await copyText(fixPrompt);
-      if (copied) {
-        showToast('Fix prompt copied');
-      } else {
-        state.showFixPromptText = true;
-        fixTaWrap.hidden = false;
-        fixTa.value = fixPrompt;
-        fixTa.focus();
-        fixTa.select();
-        showToast('Select and copy fix prompt');
-      }
+      ctx.rerender();
     });
 
-    fixActions.appendChild(copyFixBtn);
-    errBox.append(fixActions, fixTaWrap);
-    pasteSec.appendChild(errBox);
+    pasteActions.append(previewBtn, clearBtn);
+    pasteSec.append(pasteHint, pasteTa, pasteActions);
+
+    // Invalid plan panel with COPY FIX PROMPT
+    if (state.errors.length > 0) {
+      const errBox = el('div', 'import-error-box');
+      errBox.setAttribute('role', 'alert');
+      errBox.appendChild(el('h3', 'import-error-title', 'INVALID PLAN'));
+
+      const errList = el('ul', 'import-error-list');
+      for (const msg of state.errors) {
+        errList.appendChild(el('li', 'import-error-item', msg));
+      }
+      errBox.appendChild(errList);
+
+      const fixActions = el('div', 'import-actions-row');
+      const copyFixBtn = el('button', 'btn btn-outline btn-compact', 'COPY FIX PROMPT');
+      copyFixBtn.type = 'button';
+
+      const fixTaWrap = el('div', 'import-code-wrap');
+      fixTaWrap.hidden = !state.showFixPromptText;
+      const fixTa = el('textarea', 'field-textarea mono import-code-ta');
+      fixTa.readOnly = true;
+      fixTa.rows = 8;
+      fixTa.setAttribute('aria-label', 'Fix prompt');
+      fixTaWrap.appendChild(fixTa);
+
+      copyFixBtn.addEventListener('click', async () => {
+        const promptInput = readPromptInputFromState(state);
+        const fixPrompt = buildFixPrompt(state.pasteRaw, state.errors, promptInput);
+        const copied = await copyText(fixPrompt);
+        if (copied) {
+          showToast('Fix prompt copied');
+        } else {
+          state.showFixPromptText = true;
+          fixTaWrap.hidden = false;
+          fixTa.value = fixPrompt;
+          fixTa.focus();
+          fixTa.select();
+          showToast('Select and copy fix prompt');
+        }
+      });
+
+      fixActions.appendChild(copyFixBtn);
+      errBox.append(fixActions, fixTaWrap);
+      pasteSec.appendChild(errBox);
+    }
+
+    root.appendChild(pasteSec);
   }
 
-  root.appendChild(pasteSec);
-
   /* =========================================================================
-   * STEP 3: EDITABLE PREVIEW & IMPORT
+   * STEP 3: EDITABLE PREVIEW & SAVE
    * ========================================================================= */
   const loadSummaryEl = el('div', 'import-load-box');
 
@@ -602,8 +882,15 @@ export function buildImportPlanView(
       delMsBtn.setAttribute('aria-label', `Remove milestone ${mIdx + 1}`);
       delMsBtn.appendChild(iconTrash(15));
       delMsBtn.addEventListener('click', () => {
-        draft.milestones.splice(mIdx, 1);
-        ctx.rerender();
+        openConfirmDeleteSheet({
+          title: 'REMOVE MILESTONE',
+          message: `Remove milestone "${ms.title}" and its ${ms.tasks.length} task${ms.tasks.length === 1 ? '' : 's'} from preview?`,
+          confirmLabel: 'REMOVE',
+          onConfirm: () => {
+            draft.milestones.splice(mIdx, 1);
+            ctx.rerender();
+          },
+        });
       });
       msHead.appendChild(delMsBtn);
       msBlock.appendChild(msHead);
@@ -625,8 +912,15 @@ export function buildImportPlanView(
         delTaskBtn.setAttribute('aria-label', `Remove task ${mIdx + 1}.${tIdx + 1}`);
         delTaskBtn.appendChild(iconTrash(15));
         delTaskBtn.addEventListener('click', () => {
-          ms.tasks.splice(tIdx, 1);
-          ctx.rerender();
+          openConfirmDeleteSheet({
+            title: 'REMOVE TASK',
+            message: `Remove task "${task.title}" from preview?`,
+            confirmLabel: 'REMOVE',
+            onConfirm: () => {
+              ms.tasks.splice(tIdx, 1);
+              ctx.rerender();
+            },
+          });
         });
         titleRow.append(tTitleInput, delTaskBtn);
 
@@ -719,7 +1013,7 @@ export function buildImportPlanView(
 
     if (state.previewErrors.length > 0) {
       const pErrBox = el('div', 'import-error-box');
-      pErrBox.appendChild(el('h3', 'import-error-title', 'FIX BEFORE IMPORT'));
+      pErrBox.appendChild(el('h3', 'import-error-title', 'FIX BEFORE SAVING'));
       const ul = el('ul', 'import-error-list');
       for (const msg of state.previewErrors) {
         ul.appendChild(el('li', 'import-error-item', msg));
@@ -774,13 +1068,13 @@ export function buildImportPlanView(
       ctx.rerender();
     });
 
-    const importBtn = el(
+    const savePlanBtn = el(
       'button',
       'btn btn-primary btn-compact',
-      isReplan ? 'APPLY REPLAN' : 'IMPORT'
+      isReplan ? 'APPLY REPLAN' : 'SAVE PLAN'
     );
-    importBtn.type = 'button';
-    importBtn.addEventListener('click', () => {
+    savePlanBtn.type = 'button';
+    savePlanBtn.addEventListener('click', () => {
       const draftErrors = validatePlanDraft(draft);
       if (draftErrors.length > 0) {
         state.previewErrors = draftErrors;
@@ -810,7 +1104,7 @@ export function buildImportPlanView(
 
       ctx.commitStore(res.store);
       ctx.navigate(`goals/${goal.id}`);
-      showToast(isReplan ? 'Plan updated' : 'Plan imported', {
+      showToast(isReplan ? 'Plan updated' : 'Plan saved', {
         actionLabel: 'UNDO',
         onAction: () => {
           ctx.commitStore(res.snapshot);
@@ -819,7 +1113,7 @@ export function buildImportPlanView(
       });
     });
 
-    footer.append(discardBtn, importBtn);
+    footer.append(discardBtn, savePlanBtn);
     prevSec.appendChild(footer);
     root.appendChild(prevSec);
   }

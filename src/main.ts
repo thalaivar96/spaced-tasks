@@ -50,7 +50,7 @@ import {
   buildTodayView,
 } from './ui/views.ts';
 
-const APP_VERSION = 'v0.5.0';
+const APP_VERSION = 'v0.6.0';
 const LAUNCH_DATE = '27/12/2026';
 const SOURCE_URL = 'https://github.com/thalaivar96/spaced-tasks';
 const HEATMAP_FULL_YEAR_KEY = 'spaced:tasks:heatmapFullYear';
@@ -728,7 +728,7 @@ function render(): void {
         const activeKind = importStateCache.promptKind;
         mountSubShell(
           `goals/${goal.id}/${activeKind}`,
-          activeKind === 'replan' ? 'REPLAN' : 'IMPORT',
+          activeKind === 'replan' ? 'REPLAN' : 'CREATE PLAN',
           () => {
             importStateCache = null;
             navigateToHash(`goals/${goal.id}`);

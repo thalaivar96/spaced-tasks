@@ -1,4 +1,4 @@
-const CACHE_NAME = 'spaced-tasks-v0.5.0';
+const CACHE_NAME = 'spaced-tasks-v0.6.0';
 const APP_SHELL = [
   './',
   './index.html',
@@ -66,6 +66,8 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (url.origin !== self.location.origin) return;
+
+  if (url.pathname.startsWith('/api/')) return;
 
   if (request.mode === 'navigate') {
     event.respondWith(

@@ -2,5 +2,7 @@
   "name": "SPACED / TASKS",
   "description": "Monochrome habit and goal tracker in the SPACED suite.",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }
