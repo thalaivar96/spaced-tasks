@@ -1,6 +1,15 @@
-import { addDays, formatDayDDMMYYYY, isValidDayString } from './dates.ts';
+import { computeGoalProgress } from './analytics.ts';
+import {
+  addDays,
+  countDaysInclusive,
+  formatDayDDMMYYYY,
+  getWeekEndSunday,
+  getWeekStartMonday,
+  isValidDayString,
+} from './dates.ts';
+import { getOnceCompletionDay, getWeeklyCompletionsInWeek, isLogActive } from './schedule.ts';
 import { makeId } from './store.ts';
-import type { Milestone, Task, TasksStore, TaskType } from './types.ts';
+import type { Goal, GoalProgress, Milestone, Task, TasksStore, TaskType } from './types.ts';
 
 const STRICT_DMY_RE = /^(\d{2})\/(\d{2})\/(\d{4})$/;
 const VALID_TASK_TYPES = new Set<TaskType>(['once', 'daily', 'weekly']);
@@ -35,6 +44,45 @@ export interface PlanDraft {
 }
 
 export type PlanImportMode = 'append' | 'replace';
+
+export type PlanPromptKind = 'new' | 'replan';
+
+export interface GoalReplanTaskSummary {
+  id: string;
+  title: string;
+  milestoneTitle: string | null;
+  type: TaskType;
+  minutes: number;
+  startDate: string;
+  endDate: string | null;
+  timesPerWeek: number | null;
+  doneCount: number;
+  plannedUpToToday: number;
+  missedUpToToday: number;
+  statusLabel: string;
+}
+
+export interface GoalReplanMilestoneSummary {
+  title: string;
+  order: number;
+  tasks: GoalReplanTaskSummary[];
+}
+
+export interface GoalReplanSummary {
+  goalId: string;
+  goalTitle: string;
+  deadline: string;
+  today: string;
+  progress: GoalProgress;
+  milestoneCount: number;
+  taskCount: number;
+  overdueOnceCount: number;
+  recent14dDone: number;
+  recent14dMissed: number;
+  recentMissedTitles: string[];
+  milestones: GoalReplanMilestoneSummary[];
+  directTasks: GoalReplanTaskSummary[];
+}
 
 export interface PlanLoadWarning {
   day: string; // canonical YYYY-MM-DD
@@ -154,6 +202,384 @@ export function buildPlannerPrompt(input: PlanPromptInput): string {
     '- Mark each task as "once", "daily", or "weekly".',
     '- Tasks due on any single day must fit my daily time available, with no more than 5 tasks due on any single day.',
     '- Leave some slack for missed days.',
+    '- If the outcome does not fit the deadline, plan what does fit and explain in "note".',
+    '- Use DD/MM/YYYY for EVERY date strictly (never YYYY-MM-DD or MM/DD/YYYY).',
+    '- For a "once" task, "start" is its scheduled day and "end" MUST equal "start".',
+    '- For a "weekly" task, include "timesPerWeek" as an integer from 1 to 6. Omit "timesPerWeek" for "once" and "daily" tasks.',
+    '- Every "minutes" value must be a whole number between 1 and 600.',
+    '',
+    'Sample JSON schema to follow strictly:',
+    sampleJson,
+  ].join('\n');
+}
+
+function summarizeGoalTask(
+  task: Task,
+  milestoneTitle: string | null,
+  goalDeadline: string,
+  logicalToday: string,
+  store: TasksStore,
+  doneDays: Set<string>
+): { summary: GoalReplanTaskSummary; isOverdueOnce: boolean } {
+  const doneCount = doneDays.size;
+  const effectiveEnd =
+    task.endDate && task.endDate < goalDeadline ? task.endDate : goalDeadline;
+  const yesterday = addDays(logicalToday, -1);
+
+  if (task.type === 'once') {
+    const doneDay = getOnceCompletionDay(store.logs, task.id, '9999-12-31');
+    const plannedUpToToday = task.startDate <= logicalToday ? 1 : 0;
+    if (doneDay !== null) {
+      return {
+        isOverdueOnce: false,
+        summary: {
+          id: task.id,
+          title: task.title,
+          milestoneTitle,
+          type: task.type,
+          minutes: task.minutes,
+          startDate: task.startDate,
+          endDate: task.endDate,
+          timesPerWeek: null,
+          doneCount: 1,
+          plannedUpToToday,
+          missedUpToToday: 0,
+          statusLabel: `DONE ${formatDayDDMMYYYY(doneDay)}`,
+        },
+      };
+    }
+
+    const isOverdueOnce = task.startDate < logicalToday;
+    const statusLabel = isOverdueOnce
+      ? `CARRIED FROM ${formatDayDDMMYYYY(task.startDate)}`
+      : task.startDate === logicalToday
+        ? 'DUE TODAY'
+        : `STARTS ${formatDayDDMMYYYY(task.startDate)}`;
+    return {
+      isOverdueOnce,
+      summary: {
+        id: task.id,
+        title: task.title,
+        milestoneTitle,
+        type: task.type,
+        minutes: task.minutes,
+        startDate: task.startDate,
+        endDate: task.endDate,
+        timesPerWeek: null,
+        doneCount: 0,
+        plannedUpToToday,
+        missedUpToToday: isOverdueOnce ? 1 : 0,
+        statusLabel,
+      },
+    };
+  }
+
+  if (task.type === 'daily') {
+    const upToTodayEnd = logicalToday < effectiveEnd ? logicalToday : effectiveEnd;
+    const plannedUpToToday =
+      task.startDate <= upToTodayEnd ? countDaysInclusive(task.startDate, upToTodayEnd) : 0;
+    let doneInWindow = 0;
+    for (const day of doneDays) {
+      if (day >= task.startDate && day <= upToTodayEnd) doneInWindow += 1;
+    }
+
+    const pastEnd = yesterday < effectiveEnd ? yesterday : effectiveEnd;
+    const pastPlanned =
+      task.startDate <= pastEnd ? countDaysInclusive(task.startDate, pastEnd) : 0;
+    let pastDone = 0;
+    for (const day of doneDays) {
+      if (day >= task.startDate && day <= pastEnd) pastDone += 1;
+    }
+    const missedUpToToday = Math.max(0, pastPlanned - pastDone);
+
+    const statusLabel =
+      logicalToday < task.startDate
+        ? `STARTS ${formatDayDDMMYYYY(task.startDate)}`
+        : logicalToday > effectiveEnd
+          ? `ENDED · ${doneCount} DONE`
+          : `${doneInWindow}/${plannedUpToToday} DONE`;
+
+    return {
+      isOverdueOnce: false,
+      summary: {
+        id: task.id,
+        title: task.title,
+        milestoneTitle,
+        type: task.type,
+        minutes: task.minutes,
+        startDate: task.startDate,
+        endDate: task.endDate,
+        timesPerWeek: null,
+        doneCount,
+        plannedUpToToday,
+        missedUpToToday,
+        statusLabel,
+      },
+    };
+  }
+
+  // Weekly task
+  const target = task.timesPerWeek ?? 1;
+  const weekDone = getWeeklyCompletionsInWeek(store.logs, task.id, logicalToday);
+  const upToTodayEnd = logicalToday < effectiveEnd ? logicalToday : effectiveEnd;
+  let plannedUpToToday = 0;
+  let missedUpToToday = 0;
+
+  if (task.startDate <= upToTodayEnd) {
+    let weekStart = getWeekStartMonday(task.startDate);
+    const lastWeekStart = getWeekStartMonday(upToTodayEnd);
+    while (weekStart <= lastWeekStart) {
+      const weekEnd = getWeekEndSunday(weekStart);
+      const overlapStart = weekStart > task.startDate ? weekStart : task.startDate;
+      const overlapEnd = weekEnd < upToTodayEnd ? weekEnd : upToTodayEnd;
+      const activeDays = countDaysInclusive(overlapStart, overlapEnd);
+      const weekPlanned = Math.min(target, activeDays);
+      plannedUpToToday += weekPlanned;
+
+      if (weekEnd < logicalToday) {
+        let weekCompleted = 0;
+        for (const day of doneDays) {
+          if (day >= overlapStart && day <= overlapEnd) weekCompleted += 1;
+        }
+        missedUpToToday += Math.max(0, weekPlanned - weekCompleted);
+      }
+
+      weekStart = addDays(weekStart, 7);
+    }
+  }
+
+  const statusLabel =
+    logicalToday < task.startDate
+      ? `STARTS ${formatDayDDMMYYYY(task.startDate)}`
+      : logicalToday > effectiveEnd
+        ? `ENDED · ${doneCount} DONE`
+        : `THIS WK ${weekDone}/${target} · TOTAL ${doneCount}`;
+
+  return {
+    isOverdueOnce: false,
+    summary: {
+      id: task.id,
+      title: task.title,
+      milestoneTitle,
+      type: task.type,
+      minutes: task.minutes,
+      startDate: task.startDate,
+      endDate: task.endDate,
+      timesPerWeek: target,
+      doneCount,
+      plannedUpToToday,
+      missedUpToToday,
+      statusLabel,
+    },
+  };
+}
+
+/**
+ * Build a concise snapshot of a Goal's saved progress, active structure,
+ * and recent 14-day execution/missed status for replanning.
+ */
+export function buildGoalReplanSummary(
+  store: TasksStore,
+  goal: Goal,
+  logicalToday: string
+): GoalReplanSummary {
+  const progress = computeGoalProgress(store, goal);
+
+  const activeMilestones = store.milestones
+    .filter((m) => m.goalId === goal.id && m.deletedAt === null)
+    .slice()
+    .sort((a, b) => a.order - b.order || a.createdAt.localeCompare(b.createdAt));
+
+  const milestoneById = new Map<string, Milestone>();
+  for (const ms of activeMilestones) {
+    milestoneById.set(ms.id, ms);
+  }
+
+  const activeTasks = store.tasks
+    .filter((t) => t.goalId === goal.id && t.deletedAt === null)
+    .slice()
+    .sort((a, b) => a.startDate.localeCompare(b.startDate) || a.createdAt.localeCompare(b.createdAt));
+
+  const doneDaysByTaskId = new Map<string, Set<string>>();
+  const windowStart14d = addDays(logicalToday, -13);
+  const yesterday = addDays(logicalToday, -1);
+  let recent14dDone = 0;
+
+  for (const log of store.logs) {
+    if (!isLogActive(log)) continue;
+    let set = doneDaysByTaskId.get(log.taskId);
+    if (!set) {
+      set = new Set<string>();
+      doneDaysByTaskId.set(log.taskId, set);
+    }
+    set.add(log.day);
+
+    if (log.goalId === goal.id && log.day >= windowStart14d && log.day <= logicalToday) {
+      recent14dDone += 1;
+    }
+  }
+
+  // Count missed due items for this goal over past 13 days + carried overdue once items
+  let recent14dMissed = 0;
+  const recentMissedTitles: string[] = [];
+  const seenMissedTitle = new Set<string>();
+
+  for (let offset = 1; offset <= 13; offset += 1) {
+    const day = addDays(logicalToday, -offset);
+    if (day > yesterday) continue;
+    for (const task of activeTasks) {
+      if (task.startDate > day) continue;
+      if (task.type === 'weekly') continue;
+      const doneDays = doneDaysByTaskId.get(task.id);
+      if (doneDays?.has(day)) continue;
+      if (task.type === 'once') {
+        if (day !== task.startDate) continue;
+        const doneDay = getOnceCompletionDay(store.logs, task.id, day);
+        if (doneDay !== null) continue;
+      } else if (task.endDate !== null && day > task.endDate) {
+        continue;
+      }
+      recent14dMissed += 1;
+      if (!seenMissedTitle.has(task.title) && recentMissedTitles.length < 4) {
+        seenMissedTitle.add(task.title);
+        recentMissedTitles.push(task.title);
+      }
+    }
+  }
+
+  let overdueOnceCount = 0;
+  const tasksByMilestone = new Map<string, GoalReplanTaskSummary[]>();
+  const directTasks: GoalReplanTaskSummary[] = [];
+
+  for (const task of activeTasks) {
+    const ms = task.milestoneId ? milestoneById.get(task.milestoneId) ?? null : null;
+    const doneDays = doneDaysByTaskId.get(task.id) ?? new Set<string>();
+    const res = summarizeGoalTask(
+      task,
+      ms ? ms.title : null,
+      goal.deadline,
+      logicalToday,
+      store,
+      doneDays
+    );
+    if (res.isOverdueOnce) overdueOnceCount += 1;
+
+    if (ms) {
+      const bucket = tasksByMilestone.get(ms.id);
+      if (bucket) bucket.push(res.summary);
+      else tasksByMilestone.set(ms.id, [res.summary]);
+    } else {
+      directTasks.push(res.summary);
+    }
+  }
+
+  const milestones: GoalReplanMilestoneSummary[] = activeMilestones.map((ms) => ({
+    title: ms.title,
+    order: ms.order,
+    tasks: tasksByMilestone.get(ms.id) ?? [],
+  }));
+
+  return {
+    goalId: goal.id,
+    goalTitle: goal.title,
+    deadline: goal.deadline,
+    today: logicalToday,
+    progress,
+    milestoneCount: activeMilestones.length,
+    taskCount: activeTasks.length,
+    overdueOnceCount,
+    recent14dDone,
+    recent14dMissed,
+    recentMissedTitles,
+    milestones,
+    directTasks,
+  };
+}
+
+function formatReplanTaskLine(t: GoalReplanTaskSummary): string {
+  const sched =
+    t.type === 'once'
+      ? `once, ${t.minutes}m, on ${formatDayDDMMYYYY(t.startDate)}`
+      : t.type === 'daily'
+        ? `daily, ${t.minutes}m, ${t.endDate ? `${formatDayDDMMYYYY(t.startDate)}–${formatDayDDMMYYYY(t.endDate)}` : `from ${formatDayDDMMYYYY(t.startDate)}`}`
+        : `weekly ${t.timesPerWeek ?? 1}/wk, ${t.minutes}m, ${t.endDate ? `${formatDayDDMMYYYY(t.startDate)}–${formatDayDDMMYYYY(t.endDate)}` : `from ${formatDayDDMMYYYY(t.startDate)}`}`;
+  return `  - ${t.title} (${sched}) [${t.statusLabel}]`;
+}
+
+export function buildReplanPrompt(
+  input: PlanPromptInput,
+  summary: GoalReplanSummary
+): string {
+  const todayText = formatDayDDMMYYYY(input.today);
+  const deadlineText = formatDayDDMMYYYY(input.deadline);
+  const descriptionText = input.description.trim() || 'Not specified.';
+  const sampleJson = buildSamplePlanJson(input.today, input.deadline);
+
+  const scheduleLines: string[] = [];
+  summary.milestones.forEach((ms, idx) => {
+    scheduleLines.push(`Milestone ${idx + 1}: ${ms.title}`);
+    if (ms.tasks.length === 0) {
+      scheduleLines.push('  - (no active tasks)');
+    } else {
+      for (const task of ms.tasks) {
+        scheduleLines.push(formatReplanTaskLine(task));
+      }
+    }
+  });
+
+  if (summary.directTasks.length > 0) {
+    scheduleLines.push('Direct tasks (no milestone):');
+    for (const task of summary.directTasks) {
+      scheduleLines.push(formatReplanTaskLine(task));
+    }
+  }
+
+  if (scheduleLines.length === 0) {
+    scheduleLines.push('- No active milestones or tasks yet.');
+  }
+
+  const recentSummaryParts = [
+    `${summary.recent14dDone} completed`,
+    `${summary.recent14dMissed} missed due items`,
+  ];
+  if (summary.overdueOnceCount > 0) {
+    recentSummaryParts.push(`${summary.overdueOnceCount} overdue one-off carried forward`);
+  }
+  const missedSample =
+    summary.recentMissedTitles.length > 0
+      ? `- Recently missed tasks: ${summary.recentMissedTitles.join(', ')}`
+      : null;
+
+  return [
+    'You are a realistic planner helping me replan an in-progress goal.',
+    '',
+    'My updated details:',
+    `- Goal: ${summary.goalTitle}`,
+    `- Outcome: ${input.outcome.trim()}`,
+    `- Today: ${todayText}`,
+    `- Deadline: ${deadlineText}`,
+    `- Saved deadline before replan: ${formatDayDDMMYYYY(summary.deadline)}`,
+    `- Time available for tasks: ${Math.round(input.dailyMinutes)} minutes per day`,
+    `- Description / current level / context: ${descriptionText}`,
+    '',
+    'Current progress & recent activity:',
+    `- Overall progress: ${summary.progress.completed} / ${summary.progress.planned} planned (${summary.progress.percent}%)`,
+    `- Last 14 days: ${recentSummaryParts.join(', ')}`,
+    ...(missedSample ? [missedSample] : []),
+    '',
+    'Current milestones & tasks:',
+    ...scheduleLines,
+    '',
+    'Two-step instructions:',
+    '1. First, ask me a few short clarifying questions (about what caused any misses/blockers, which existing tasks to keep, split, drop, or reschedule, and my realistic capacity from today onward). Wait for my answers before outputting the plan.',
+    '2. Once I answer, reply with ONLY one valid JSON object and no other text (no markdown prose around it) representing the UPDATED remaining schedule from Today onward (do not re-schedule completed one-off tasks).',
+    '',
+    'Replanning rules:',
+    '- Return 1 to 6 milestones in order covering the remaining work cleanly.',
+    '- Give each milestone small, concrete tasks that start with a verb and have a clear finish.',
+    '- Mark each task as "once", "daily", or "weekly".',
+    '- Tasks due on any single day must fit my daily time available, with no more than 5 tasks due on any single day.',
+    '- Leave slack for missed days and adjust scope if behind.',
     '- If the outcome does not fit the deadline, plan what does fit and explain in "note".',
     '- Use DD/MM/YYYY for EVERY date strictly (never YYYY-MM-DD or MM/DD/YYYY).',
     '- For a "once" task, "start" is its scheduled day and "end" MUST equal "start".',

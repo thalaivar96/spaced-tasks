@@ -8,14 +8,18 @@ import {
 import {
   applyImportedPlan,
   buildFixPrompt,
+  buildGoalReplanSummary,
   buildPlannerPrompt,
+  buildReplanPrompt,
   checkDailyPlanLoad,
   parseAndValidatePlanText,
   validatePlanDraft,
   validatePlanPromptInput,
+  type GoalReplanSummary,
   type PlanDraft,
   type PlanImportMode,
   type PlanPromptInput,
+  type PlanPromptKind,
 } from '../domain/plan.ts';
 import type { Goal, TaskType } from '../domain/types.ts';
 import { iconTrash } from './icons.ts';
@@ -76,6 +80,8 @@ async function copyText(text: string): Promise<boolean> {
 
 export interface ImportPlanState {
   goalId: string;
+  promptKind: PlanPromptKind;
+  routePromptKind: PlanPromptKind;
   outcome: string;
   todayRaw: string;
   deadlineRaw: string;
@@ -90,11 +96,16 @@ export interface ImportPlanState {
   previewErrors: string[];
 }
 
-export function createInitialImportState(goal: Goal): ImportPlanState {
+export function createInitialImportState(
+  goal: Goal,
+  promptKind: PlanPromptKind = 'new'
+): ImportPlanState {
   const logicalToday = getLogicalDay();
   const safeDeadline = goal.deadline >= logicalToday ? goal.deadline : logicalToday;
   return {
     goalId: goal.id,
+    promptKind,
+    routePromptKind: promptKind,
     outcome: goal.outcome ?? goal.title,
     todayRaw: formatDayDDMMYYYY(logicalToday),
     deadlineRaw: formatDayDDMMYYYY(safeDeadline),
@@ -105,7 +116,7 @@ export function createInitialImportState(goal: Goal): ImportPlanState {
     errors: [],
     showFixPromptText: false,
     draft: null,
-    mode: 'append',
+    mode: promptKind === 'replan' ? 'replace' : 'append',
     previewErrors: [],
   };
 }
@@ -135,10 +146,14 @@ export function buildImportPlanView(
     (t) => t.goalId === goal.id && t.deletedAt === null
   ).length;
   const hasExistingStructure = existingMilestoneCount > 0 || existingTaskCount > 0;
+  const isReplan = state.promptKind === 'replan' && hasExistingStructure;
+  const replanSummary: GoalReplanSummary | null = isReplan
+    ? buildGoalReplanSummary(store, goal, getLogicalDay())
+    : null;
 
   // Goal context header
   const head = el('section', 'detail-head');
-  head.appendChild(el('span', 'summary-kicker', 'IMPORT PLAN'));
+  head.appendChild(el('span', 'summary-kicker', isReplan ? 'REPLAN GOAL' : 'IMPORT PLAN'));
   head.appendChild(el('h1', 'detail-title', goal.title));
   head.appendChild(
     el(
@@ -147,13 +162,100 @@ export function buildImportPlanView(
       `DEADLINE ${formatDayDDMMYYYY(goal.deadline)} · ${existingMilestoneCount} MILESTONES · ${existingTaskCount} TASKS`
     )
   );
+
+  if (hasExistingStructure) {
+    const kindSeg = el('div', 'segmented-control');
+    const newPlanBtn = el(
+      'button',
+      `segmented-item${!isReplan ? ' is-active' : ''}`,
+      'NEW PLAN'
+    );
+    newPlanBtn.type = 'button';
+    newPlanBtn.addEventListener('click', () => {
+      if (state.promptKind === 'new') return;
+      state.promptKind = 'new';
+      if (!state.draft) state.mode = 'append';
+      ctx.rerender();
+    });
+
+    const replanBtn = el(
+      'button',
+      `segmented-item${isReplan ? ' is-active' : ''}`,
+      'REPLAN'
+    );
+    replanBtn.type = 'button';
+    replanBtn.addEventListener('click', () => {
+      if (state.promptKind === 'replan') return;
+      state.promptKind = 'replan';
+      if (!state.draft) state.mode = 'replace';
+      ctx.rerender();
+    });
+
+    kindSeg.append(newPlanBtn, replanBtn);
+    head.appendChild(kindSeg);
+  }
   root.appendChild(head);
 
   /* =========================================================================
    * STEP 1: INTERACTIVE PROMPT BUILDER
    * ========================================================================= */
   const promptSec = el('section', 'import-section');
-  promptSec.appendChild(el('h2', 'section-label', '01. BUILD PROMPT'));
+  promptSec.appendChild(
+    el('h2', 'section-label', isReplan ? '01. BUILD REPLAN PROMPT' : '01. BUILD PROMPT')
+  );
+
+  if (replanSummary) {
+    const snapBox = el('div', 'replan-summary-box');
+    snapBox.appendChild(el('span', 'import-load-title mono', 'INCLUDED GOAL CONTEXT'));
+
+    const stat1 = el('div', 'replan-stat-row');
+    stat1.appendChild(el('span', 'meta-key', 'PROGRESS'));
+    stat1.appendChild(
+      el(
+        'span',
+        'meta-val mono',
+        `${replanSummary.progress.completed} / ${replanSummary.progress.planned} · ${replanSummary.progress.percent}%`
+      )
+    );
+    snapBox.appendChild(stat1);
+
+    const recentParts = [
+      `${replanSummary.recent14dDone} DONE`,
+      `${replanSummary.recent14dMissed} MISSED`,
+    ];
+    if (replanSummary.overdueOnceCount > 0) {
+      recentParts.push(`${replanSummary.overdueOnceCount} CARRIED`);
+    }
+    const stat2 = el('div', 'replan-stat-row');
+    stat2.appendChild(el('span', 'meta-key', 'LAST 14D'));
+    stat2.appendChild(el('span', 'meta-val mono', recentParts.join(' · ')));
+    snapBox.appendChild(stat2);
+
+    const allTaskSummaries = [
+      ...replanSummary.milestones.flatMap((m) => m.tasks),
+      ...replanSummary.directTasks,
+    ];
+    if (allTaskSummaries.length > 0) {
+      const taskPreviewList = el('div', 'replan-task-list');
+      const shown = allTaskSummaries.slice(0, 4);
+      for (const t of shown) {
+        const line = el('span', 'replan-task-item mono', `${t.title} · ${t.statusLabel}`);
+        taskPreviewList.appendChild(line);
+      }
+      if (allTaskSummaries.length > shown.length) {
+        taskPreviewList.appendChild(
+          el(
+            'span',
+            'replan-task-item mono',
+            `+${allTaskSummaries.length - shown.length} MORE TASKS IN PROMPT`
+          )
+        );
+      }
+      snapBox.appendChild(taskPreviewList);
+    }
+
+    promptSec.appendChild(snapBox);
+  }
 
   const formErr = el('p', 'sheet-error');
   formErr.hidden = true;
@@ -257,6 +359,10 @@ export function buildImportPlanView(
   promptPreviewTa.setAttribute('aria-label', 'Generated planner prompt');
   promptPreviewWrap.appendChild(promptPreviewTa);
 
+  function generatePromptText(input: PlanPromptInput): string {
+    return replanSummary ? buildReplanPrompt(input, replanSummary) : buildPlannerPrompt(input);
+  }
+
   function syncPromptTextarea() {
     if (!state.showPromptText) return;
     const input = readPromptInputFromState(state);
@@ -265,7 +371,7 @@ export function buildImportPlanView(
       promptPreviewTa.value = '';
       promptPreviewTa.placeholder = err;
     } else {
-      promptPreviewTa.value = buildPlannerPrompt(input);
+      promptPreviewTa.value = generatePromptText(input);
     }
   }
 
@@ -277,7 +383,7 @@ export function buildImportPlanView(
       formErr.hidden = false;
       return;
     }
-    const prompt = buildPlannerPrompt(input);
+    const prompt = generatePromptText(input);
     const copied = await copyText(prompt);
     if (copied) {
       showToast('Copied');
@@ -668,7 +774,11 @@ export function buildImportPlanView(
       ctx.rerender();
     });
 
-    const importBtn = el('button', 'btn btn-primary btn-compact', 'IMPORT');
+    const importBtn = el(
+      'button',
+      'btn btn-primary btn-compact',
+      isReplan ? 'APPLY REPLAN' : 'IMPORT'
+    );
     importBtn.type = 'button';
     importBtn.addEventListener('click', () => {
       const draftErrors = validatePlanDraft(draft);
@@ -700,7 +810,7 @@ export function buildImportPlanView(
 
       ctx.commitStore(res.store);
       ctx.navigate(`goals/${goal.id}`);
-      showToast('Plan imported', {
+      showToast(isReplan ? 'Plan updated' : 'Plan imported', {
         actionLabel: 'UNDO',
         onAction: () => {
           ctx.commitStore(res.snapshot);

@@ -11,7 +11,9 @@ import {
 import {
   applyImportedPlan,
   buildFixPrompt,
+  buildGoalReplanSummary,
   buildPlannerPrompt,
+  buildReplanPrompt,
   checkDailyPlanLoad,
   parseAndValidatePlanText,
 } from '../src/domain/plan.ts';
@@ -860,4 +862,167 @@ test('syncPreferencesWithRtdb pulls remote prefs on new device and pushes local 
   assert.equal((storedRemote as { theme: string }).theme, 'dark');
   assert.equal((storedRemote as { heatmapFullYear: boolean }).heatmapFullYear, false);
 });
+
+test('buildGoalReplanSummary & buildReplanPrompt capture progress, missed items, tasks, and valid DD/MM/YYYY schema', () => {
+  let store = createEmptyStore();
+  const g = addGoal(store, {
+    title: 'Master TypeScript',
+    deadline: '2027-01-10',
+    outcome: 'Ship 2 typed web apps',
+    dailyMinutes: 45,
+    description: 'Knows basic JS, struggling on evenings',
+  });
+  store = g.store;
+
+  const ms = addMilestone(store, g.goal.id, 'Core Types');
+  store = ms.store;
+
+  const tDoneOnce = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: ms.milestone.id,
+    title: 'Set up tsconfig',
+    type: 'once',
+    minutes: 15,
+    startDate: '2026-12-24',
+    endDate: '2026-12-24',
+    timesPerWeek: null,
+  });
+  store = tDoneOnce.store;
+
+  const tOverdueOnce = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: ms.milestone.id,
+    title: 'Refactor API client',
+    type: 'once',
+    minutes: 30,
+    startDate: '2026-12-26',
+    endDate: '2026-12-26',
+    timesPerWeek: null,
+  });
+  store = tOverdueOnce.store;
+
+  const tDaily = addTask(store, {
+    goalId: g.goal.id,
+    milestoneId: ms.milestone.id,
+    title: 'Solve type puzzles',
+    type: 'daily',
+    minutes: 20,
+    startDate: '2026-12-25',
+    endDate: '2026-12-30',
+    timesPerWeek: null,
+  });
+  store = tDaily.store;
+
+  store = toggleTaskLog(store, tDoneOnce.task.id, '2026-12-24').store;
+  store = toggleTaskLog(store, tDaily.task.id, '2026-12-25').store;
+  store = toggleTaskLog(store, tDaily.task.id, '2026-12-27').store;
+
+  const summary = buildGoalReplanSummary(store, store.goals[0], '2026-12-28');
+  assert.equal(summary.milestoneCount, 1);
+  assert.equal(summary.taskCount, 3);
+  assert.equal(summary.overdueOnceCount, 1);
+  assert.equal(summary.recent14dDone, 3);
+  // Missed past days: Dec 26 once + Dec 26 daily = 2 missed before Dec 28
+  assert.equal(summary.recent14dMissed, 2);
+  const msTasks = summary.milestones[0].tasks;
+  assert.equal(
+    msTasks.find((t) => t.title === 'Set up tsconfig')?.statusLabel,
+    'DONE 24/12/2026'
+  );
+  assert.equal(
+    msTasks.find((t) => t.title === 'Refactor API client')?.statusLabel,
+    'CARRIED FROM 26/12/2026'
+  );
+  assert.equal(
+    msTasks.find((t) => t.title === 'Solve type puzzles')?.statusLabel,
+    '2/4 DONE'
+  );
+
+  const prompt = buildReplanPrompt(
+    {
+      outcome: 'Ship 2 typed web apps',
+      today: '2026-12-28',
+      deadline: '2027-01-20',
+      dailyMinutes: 40,
+      description: 'Need lighter weekday load',
+    },
+    summary
+  );
+
+  assert.ok(prompt.includes('Master TypeScript'));
+  assert.ok(prompt.includes('Ship 2 typed web apps'));
+  assert.ok(prompt.includes('28/12/2026'));
+  assert.ok(prompt.includes('20/01/2027'));
+  assert.ok(prompt.includes('40 minutes per day'));
+  assert.ok(prompt.includes('Need lighter weekday load'));
+  assert.ok(prompt.includes('3 / 8 planned (38%)'));
+  assert.ok(prompt.includes('CARRIED FROM 26/12/2026'));
+  assert.ok(prompt.toLowerCase().includes('ask me a few short clarifying questions'));
+
+  const sampleCheck = parseAndValidatePlanText(prompt);
+  assert.equal(sampleCheck.ok, true);
+});
+
+test('reconcileStoreCommit tombstones undone replanned milestones/tasks so stale cloud copy cannot resurrect them', () => {
+  const t1 = new Date('2026-12-28T08:00:00.000Z');
+  const tApply = new Date('2026-12-28T08:05:00.000Z');
+  const tUndo = new Date('2026-12-28T08:06:00.000Z');
+
+  let store = createEmptyStore();
+  const g = addGoal(store, { title: 'Write book', deadline: '2027-02-01' }, t1);
+  store = g.store;
+  const oldMs = addMilestone(store, g.goal.id, 'Outline', t1);
+  store = oldMs.store;
+
+  const parsed = parseAndValidatePlanText(
+    JSON.stringify({
+      version: 1,
+      goal: 'Write book',
+      note: 'Replanned schedule',
+      milestones: [
+        {
+          title: 'Draft chapters',
+          tasks: [
+            {
+              title: 'Write 500 words',
+              type: 'daily',
+              minutes: 30,
+              start: '28/12/2026',
+              end: '15/01/2027',
+            },
+          ],
+        },
+      ],
+    })
+  );
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+
+  const applied = applyImportedPlan(
+    store,
+    g.goal.id,
+    parsed.draft,
+    {
+      outcome: 'Finish first draft',
+      deadline: '2027-02-15',
+      dailyMinutes: 30,
+      description: 'Mornings only',
+    },
+    'replace',
+    tApply
+  );
+
+  // Suppose applied.store was synced to cloud before user taps UNDO
+  const cloudCopy = applied.store;
+  const undoneLocal = reconcileStoreCommit(applied.store, applied.snapshot, tUndo);
+  const merged = mergeTasksStores(undoneLocal, cloudCopy);
+
+  const activeMs = merged.merged.milestones.filter(
+    (m) => m.goalId === g.goal.id && m.deletedAt === null
+  );
+  assert.equal(activeMs.length, 1);
+  assert.equal(activeMs[0].title, 'Outline');
+  assert.equal(merged.changedRemote, true);
+});
+
 

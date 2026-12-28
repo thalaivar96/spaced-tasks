@@ -409,13 +409,27 @@ export function buildGoalDetailView(ctx: ViewContext, goal: Goal): HTMLElement {
     });
   });
 
-  const importPlanBtn = el('button', 'btn btn-primary btn-chip', 'IMPORT PLAN');
+  const hasStructure = milestones.length > 0 || tasks.length > 0;
+  const importPlanBtn = el(
+    'button',
+    `btn ${hasStructure ? 'btn-outline' : 'btn-primary'} btn-chip`,
+    'IMPORT PLAN'
+  );
   importPlanBtn.type = 'button';
   importPlanBtn.addEventListener('click', () => {
     ctx.navigate(`goals/${goal.id}/import`);
   });
 
-  actions.append(editGoalBtn, archiveBtn, delGoalBtn, importPlanBtn);
+  if (hasStructure) {
+    const replanBtn = el('button', 'btn btn-primary btn-chip', 'REPLAN');
+    replanBtn.type = 'button';
+    replanBtn.addEventListener('click', () => {
+      ctx.navigate(`goals/${goal.id}/replan`);
+    });
+    actions.append(editGoalBtn, archiveBtn, delGoalBtn, importPlanBtn, replanBtn);
+  } else {
+    actions.append(editGoalBtn, archiveBtn, delGoalBtn, importPlanBtn);
+  }
   head.appendChild(actions);
   root.appendChild(head);
 

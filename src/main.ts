@@ -50,7 +50,7 @@ import {
   buildTodayView,
 } from './ui/views.ts';
 
-const APP_VERSION = 'v0.4.0';
+const APP_VERSION = 'v0.5.0';
 const LAUNCH_DATE = '27/12/2026';
 const SOURCE_URL = 'https://github.com/thalaivar96/spaced-tasks';
 const HEATMAP_FULL_YEAR_KEY = 'spaced:tasks:heatmapFullYear';
@@ -285,15 +285,29 @@ async function runCloudSync(
   return overallOk;
 }
 
-function getGoalSubRouteFromHash(): { goalId: string; isImport: boolean } | null {
-  const cleaned = window.location.hash.replace(/^#\/?/, '').split('?')[0].trim();
+function getGoalSubRouteFromHash(): {
+  goalId: string;
+  isImport: boolean;
+  promptKind: 'new' | 'replan';
+} | null {
+  const [rawPath, rawQuery = ''] = window.location.hash.replace(/^#\/?/, '').split('?');
+  const cleaned = rawPath.trim();
   if (!cleaned.startsWith('goals/')) return null;
   const rest = cleaned.slice('goals/'.length).trim();
   if (!rest) return null;
   const parts = rest.split('/');
   const goalId = parts[0]?.trim() || '';
   if (!goalId) return null;
-  return { goalId, isImport: parts[1] === 'import' };
+  const sub = parts[1]?.trim() || '';
+  if (sub === 'replan') {
+    return { goalId, isImport: true, promptKind: 'replan' };
+  }
+  if (sub === 'import') {
+    const params = new URLSearchParams(rawQuery);
+    const promptKind = params.get('mode') === 'replan' ? 'replan' : 'new';
+    return { goalId, isImport: true, promptKind };
+  }
+  return { goalId, isImport: false, promptKind: 'new' };
 }
 
 function navigateToHash(path: string): void {
@@ -531,7 +545,9 @@ function computeCurrentRouteKey(session: { username: string } | null): string {
   if (route === 'goals') {
     const goalSub = getGoalSubRouteFromHash();
     if (goalSub) {
-      return goalSub.isImport ? `goals/${goalSub.goalId}/import` : `goals/${goalSub.goalId}`;
+      return goalSub.isImport
+        ? `goals/${goalSub.goalId}/${goalSub.promptKind}`
+        : `goals/${goalSub.goalId}`;
     }
   }
   return route;
@@ -702,12 +718,17 @@ function render(): void {
       store.goals.find((g) => g.id === goalSub.goalId && g.deletedAt === null) ?? null;
     if (goal) {
       if (goalSub.isImport) {
-        if (!importStateCache || importStateCache.goalId !== goal.id) {
-          importStateCache = createInitialImportState(goal);
+        if (
+          !importStateCache ||
+          importStateCache.goalId !== goal.id ||
+          importStateCache.routePromptKind !== goalSub.promptKind
+        ) {
+          importStateCache = createInitialImportState(goal, goalSub.promptKind);
         }
+        const activeKind = importStateCache.promptKind;
         mountSubShell(
-          `goals/${goal.id}/import`,
-          'IMPORT',
+          `goals/${goal.id}/${activeKind}`,
+          activeKind === 'replan' ? 'REPLAN' : 'IMPORT',
           () => {
             importStateCache = null;
             navigateToHash(`goals/${goal.id}`);

@@ -568,11 +568,26 @@ export function reconcileStoreCommit(
 ): TasksStore {
   if (!prev) return next;
   const nowMs = now.getTime();
+  const tombstoneDeleted = <T extends { deletedAt: string | null; updatedAt: string }>(
+    missing: T,
+    ts: string
+  ): T =>
+    missing.deletedAt === null
+      ? {
+          ...missing,
+          deletedAt: ts,
+          updatedAt: ts,
+        }
+      : {
+          ...missing,
+          updatedAt: missing.updatedAt >= ts ? missing.updatedAt : ts,
+        };
+
   return {
     ...next,
-    goals: reconcileRecordList(prev.goals, next.goals, nowMs),
-    milestones: reconcileRecordList(prev.milestones, next.milestones, nowMs),
-    tasks: reconcileRecordList(prev.tasks, next.tasks, nowMs),
+    goals: reconcileRecordList(prev.goals, next.goals, nowMs, tombstoneDeleted),
+    milestones: reconcileRecordList(prev.milestones, next.milestones, nowMs, tombstoneDeleted),
+    tasks: reconcileRecordList(prev.tasks, next.tasks, nowMs, tombstoneDeleted),
     logs: reconcileRecordList(prev.logs, next.logs, nowMs, (missingLog, ts) =>
       missingLog.undoneAt === null
         ? {
