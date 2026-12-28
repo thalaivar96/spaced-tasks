@@ -14,7 +14,7 @@ import {
   type PlanPromptInput,
 } from './src/domain/plan.ts';
 
-const MODEL_ID = 'gemini-helium';
+const MODEL_ID = 'gemini-3.5-flash-lite';
 const PORT = Number(process.env.PORT) || 3000;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
