@@ -1,4 +1,5 @@
 import {
+  addDays,
   formatDateInputAutoSlash,
   formatDayDDMMYYYY,
   getLogicalDay,
@@ -463,8 +464,56 @@ export function openTodoSheet({
     const dueGroup = el('div', 'field-group');
     const dueLabel = el('label', 'field-label', 'DUE DATE (DD/MM/YYYY · OPT)');
     dueLabel.setAttribute('for', 'todo-due-input');
+
+    const todayIso = getLogicalDay();
+    const tomorrowIso = addDays(todayIso, 1);
+
+    const chipRow = el('div', 'date-chip-row');
+    chipRow.setAttribute('role', 'group');
+    chipRow.setAttribute('aria-label', 'Quick due date options');
+
+    const todayChip = el('button', 'date-chip mono', 'TODAY');
+    todayChip.type = 'button';
+    const tomorrowChip = el('button', 'date-chip mono', 'TOMORROW');
+    tomorrowChip.type = 'button';
+    const clearChip = el('button', 'date-chip mono date-chip-clear', 'CLEAR');
+    clearChip.type = 'button';
+    chipRow.append(todayChip, tomorrowChip, clearChip);
+
     const dueInput = createDDMMYYYYInput('todo-due-input', todo?.dueDate ?? null);
-    dueGroup.append(dueLabel, dueInput);
+
+    function syncDateChips(): void {
+      const raw = dueInput.value.trim();
+      const parsed = parseDDMMYYYYToISO(raw);
+      const isToday = parsed === todayIso;
+      const isTomorrow = parsed === tomorrowIso;
+      todayChip.classList.toggle('is-active', isToday);
+      todayChip.setAttribute('aria-pressed', String(isToday));
+      tomorrowChip.classList.toggle('is-active', isTomorrow);
+      tomorrowChip.setAttribute('aria-pressed', String(isTomorrow));
+      clearChip.disabled = raw === '';
+    }
+
+    todayChip.addEventListener('click', () => {
+      dueInput.value = formatDayDDMMYYYY(todayIso);
+      syncDateChips();
+    });
+
+    tomorrowChip.addEventListener('click', () => {
+      dueInput.value = formatDayDDMMYYYY(tomorrowIso);
+      syncDateChips();
+    });
+
+    clearChip.addEventListener('click', () => {
+      dueInput.value = '';
+      syncDateChips();
+      dueInput.focus();
+    });
+
+    dueInput.addEventListener('input', syncDateChips);
+    syncDateChips();
+
+    dueGroup.append(dueLabel, chipRow, dueInput);
 
     const pinRow = el('div', 'theme-toggle-row todo-pin-switch-row');
     const pinLabel = el('span', 'field-label', 'PIN TO TODAY');

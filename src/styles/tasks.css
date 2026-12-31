@@ -1278,3 +1278,102 @@ body.has-bottom-nav .toast-region {
   height: 36px;
 }
 
+.date-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.date-chip {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  transition: background-color 90ms ease, border-color 90ms ease, color 90ms ease, opacity 90ms ease;
+}
+
+.date-chip:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  background-color: var(--bg-surface-hover);
+}
+
+.date-chip.is-active {
+  background-color: var(--btn-primary-bg);
+  border-color: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+}
+
+.date-chip.is-active:hover:not(:disabled) {
+  background-color: var(--btn-primary-bg);
+  border-color: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+}
+
+.date-chip:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+/* =========================================================================
+ * INFINITYSPACE CANVAS (@spaced/core v1.5.0)
+ * Login screen always uses InfinitySpace-canvas; main app is opt-in via Settings.
+ * ========================================================================= */
+body[data-infinity-space='canvas'] {
+  min-height: 100dvh;
+}
+
+body[data-infinity-space='canvas'] > .infinity-backdrop-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  display: block;
+}
+
+body[data-infinity-space='canvas'] #app {
+  position: relative;
+  z-index: 1;
+}
+
+body[data-infinity-space='canvas'] .auth-screen {
+  background-color: transparent;
+}
+
+body[data-infinity-space='canvas'] .auth-card {
+  position: relative;
+  z-index: 1;
+}
+
+body[data-infinity-space='canvas'] .shell {
+  background-color: transparent;
+}
+
+body[data-infinity-space='canvas'] .top-header {
+  position: relative;
+  z-index: 20;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+body[data-infinity-space='canvas'] .heatmap-grid-outer.is-full-year .heatmap-weekdays {
+  background-color: rgba(14, 14, 14, 0.78);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+
+html[data-theme='light']
+  body[data-infinity-space='canvas']
+  .heatmap-grid-outer.is-full-year
+  .heatmap-weekdays {
+  background-color: rgba(244, 244, 244, 0.8);
+}
+
+

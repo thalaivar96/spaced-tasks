@@ -1,4 +1,5 @@
 declare module '@spaced/core/css';
+declare module '@spaced/core/infinity-space/css';
 
 declare module '@spaced/core' {
   export const THEME_DARK: string;
@@ -145,4 +146,44 @@ declare module '@spaced/core' {
   export function iconChevronDown(size?: number): SVGSVGElement;
   export function iconBack(size?: number): SVGSVGElement;
   export function iconClose(size?: number): SVGSVGElement;
+
+  export type InfinityMode = 'canvas' | 'frame';
+
+  export const INFINITY_MODES: Readonly<{
+    CANVAS: 'canvas';
+    FRAME: 'frame';
+  }>;
+
+  export interface InfinitySpaceOptions {
+    mode?: InfinityMode | 'InfinitySpace-canvas' | 'InfinitySpace-frame';
+    shell?: HTMLElement | null;
+    hero?: HTMLElement | null;
+    footer?: HTMLElement | null;
+    scrollMain?: HTMLElement | null;
+    spacing?: number;
+    waveSpeed?: number;
+    waveFrequency?: number;
+  }
+
+  export interface InfinitySpaceController {
+    getMode: () => InfinityMode;
+    setMode: (nextMode: InfinityMode | 'InfinitySpace-canvas' | 'InfinitySpace-frame') => InfinityMode;
+    redraw: () => void;
+    destroy: () => void;
+  }
+
+  export function normalizeInfinityMode(mode?: string): InfinityMode;
+  export function mountInfinitySpace(opts?: InfinitySpaceOptions): InfinitySpaceController;
 }
+
+declare module '@spaced/core/infinity-space' {
+  export {
+    INFINITY_MODES,
+    normalizeInfinityMode,
+    mountInfinitySpace,
+    type InfinityMode,
+    type InfinitySpaceOptions,
+    type InfinitySpaceController,
+  } from '@spaced/core';
+}
+

@@ -50,7 +50,7 @@ A calm, monochrome habit, goal, and to-do tracker in the **SPACED** suite—buil
 | **`GOALS`** | Long-Term Structure | Active/Archived filtering, inline pencil icon for editing a goal's name/deadline, ordered milestones, numeric + bar progress up to the deadline, and **Create Plan** / **Replan**. |
 | **`ACTIVITY`** | Consistency & Audit | Rolling 52-week monochrome heat-map (3 four-month pages or a single 12-month slide), day drill-down showing **`DONE`** timestamps and **`MISSED`** / **`PENDING`** items, and per-log deletion with `UNDO`. |
 
-Open the top-right **Settings / About** icon to toggle Dark/Light theme, switch between 4-month paginated or 12-month heat-map view, install the app as a PWA, or manage Cloud Sync.
+Open the top-right **Settings / About** icon to toggle Dark/Light theme, enable the optional **InfinitySpace Canvas** halftone backdrop (off by default in the workspace; always active on the login screen), switch between 4-month paginated or 12-month heat-map view, install the app as a PWA, or manage Cloud Sync.
 
 ---
 

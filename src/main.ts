@@ -1,4 +1,5 @@
 import '@spaced/core/css';
+import '@spaced/core/infinity-space/css';
 import './styles/tasks.css';
 
 import {
@@ -15,6 +16,8 @@ import {
   iconHome,
   iconLayers,
   iconSettings,
+  INFINITY_MODES,
+  mountInfinitySpace,
   mountSplash,
   readSession,
   readTheme,
@@ -24,6 +27,7 @@ import {
   THEME_LIGHT,
   watchInstallPrompt,
   type FloatingNavBar,
+  type InfinitySpaceController,
 } from '@spaced/core';
 import { HEATMAP_PAGE_COUNT } from './domain/analytics.ts';
 import { formatDayTimeDDMMYYYY, getLogicalDay } from './domain/dates.ts';
@@ -63,6 +67,7 @@ const APP_VERSION = 'v0.6.0';
 const LAUNCH_DATE = '27/12/2026';
 const SOURCE_URL = 'https://github.com/thalaivar96/spaced-tasks';
 const HEATMAP_FULL_YEAR_KEY = 'spaced:tasks:heatmapFullYear';
+const INFINITY_SPACE_KEY = 'spaced:tasks:infinitySpace';
 
 function readHeatmapFullYear(): boolean {
   try {
@@ -75,6 +80,22 @@ function readHeatmapFullYear(): boolean {
 function saveHeatmapFullYear(enabled: boolean): void {
   try {
     localStorage.setItem(HEATMAP_FULL_YEAR_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage errors cleanly.
+  }
+}
+
+function readInfinitySpaceEnabled(): boolean {
+  try {
+    return localStorage.getItem(INFINITY_SPACE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveInfinitySpaceEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(INFINITY_SPACE_KEY, enabled ? '1' : '0');
   } catch {
     // Ignore storage errors cleanly.
   }
@@ -111,6 +132,8 @@ watchInstallPrompt({
 let goalsFilter: GoalStatus = 'active';
 let todoFilter: TodoFilter = 'open';
 let heatmapFullYear = readHeatmapFullYear();
+let infinitySpaceEnabled = readInfinitySpaceEnabled();
+let infinitySpaceController: InfinitySpaceController | null = null;
 let cloudSyncEnabled = isCloudSyncEnabled();
 let activityPageIndex = HEATMAP_PAGE_COUNT - 1; // Latest 4 months (page 3/3)
 let selectedActivityDay = getLogicalDay();
@@ -130,6 +153,22 @@ let lastSyncError: string | null = null;
 let initialSyncUsername: string | null = null;
 let lastVisibilitySyncMs = 0;
 let todoPruneTimer: number | null = null;
+
+function syncInfinitySpace(active: boolean): void {
+  if (active) {
+    if (!infinitySpaceController) {
+      infinitySpaceController = mountInfinitySpace({
+        mode: INFINITY_MODES.CANVAS,
+        shell: document.body,
+      });
+    }
+    return;
+  }
+  if (infinitySpaceController) {
+    infinitySpaceController.destroy();
+    infinitySpaceController = null;
+  }
+}
 
 function clearTodoPruneTimer(): void {
   if (todoPruneTimer !== null) {
@@ -510,6 +549,51 @@ function buildHeatmapPreferenceNode(username: string): HTMLElement {
   return wrap;
 }
 
+function buildInfinitySpacePreferenceNode(): HTMLElement {
+  const wrap = document.createElement('div');
+  wrap.className = 'pref-row-group';
+
+  const row = document.createElement('div');
+  row.className = 'theme-toggle-row';
+  const key = document.createElement('span');
+  key.className = 'meta-key';
+  key.textContent = 'INFINITYSPACE CANVAS';
+
+  const meta = document.createElement('div');
+  meta.className = 'theme-toggle-meta';
+  const stateLabel = document.createElement('span');
+  stateLabel.className = 'theme-toggle-state mono';
+  stateLabel.textContent = infinitySpaceEnabled ? 'ON' : 'OFF';
+
+  const switchBtn = document.createElement('button');
+  switchBtn.type = 'button';
+  switchBtn.className = 'switch';
+  switchBtn.setAttribute('role', 'switch');
+  switchBtn.setAttribute('aria-checked', String(infinitySpaceEnabled));
+  switchBtn.setAttribute('aria-label', 'Toggle InfinitySpace halftone canvas across the app');
+  const thumb = document.createElement('span');
+  thumb.className = 'switch-thumb';
+  switchBtn.appendChild(thumb);
+
+  switchBtn.addEventListener('click', () => {
+    infinitySpaceEnabled = !infinitySpaceEnabled;
+    saveInfinitySpaceEnabled(infinitySpaceEnabled);
+    stateLabel.textContent = infinitySpaceEnabled ? 'ON' : 'OFF';
+    switchBtn.setAttribute('aria-checked', String(infinitySpaceEnabled));
+    syncInfinitySpace(infinitySpaceEnabled);
+  });
+
+  meta.append(stateLabel, switchBtn);
+  row.append(key, meta);
+
+  const note = document.createElement('p');
+  note.className = 'pref-note';
+  note.textContent = 'Apply the animated halftone backdrop behind all tabs.';
+
+  wrap.append(row, note);
+  return wrap;
+}
+
 function buildCloudSyncPreferenceNode(username: string, store: TasksStore): HTMLElement {
   const wrap = document.createElement('div');
   wrap.className = 'pref-row-group';
@@ -697,6 +781,7 @@ function render(): void {
     subShell = null;
     initialSyncUsername = null;
     lastSyncError = null;
+    syncInfinitySpace(true);
     replaceChildren(
       root,
       createAuthView({
@@ -708,6 +793,7 @@ function render(): void {
   }
 
   document.body.classList.add('is-app-view');
+  syncInfinitySpace(infinitySpaceEnabled);
   const store = ensureUserStore(session.username);
   scheduleNextTodoPrune(session.username, store);
   if (cloudSyncEnabled && initialSyncUsername !== session.username) {
@@ -719,6 +805,7 @@ function render(): void {
 
   if (route === 'about') {
     const extraPreferences: HTMLElement[] = [
+      buildInfinitySpacePreferenceNode(),
       buildHeatmapPreferenceNode(session.username),
       buildCloudSyncPreferenceNode(session.username, store),
     ];
