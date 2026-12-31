@@ -55,12 +55,26 @@ export interface TaskLog {
   updatedAt: string;
 }
 
+export interface TodoItem {
+  id: string;
+  title: string;
+  dueDate: string | null; // canonical YYYY-MM-DD or null
+  pinned: boolean;
+  notes: string | null;
+  completedAt: string | null;
+  completedDay: string | null; // canonical YYYY-MM-DD logical day when completed
+  createdAt: string;
+  updatedAt: string;
+  deletedAt: string | null;
+}
+
 export interface TasksStore {
   version: 1;
   goals: Goal[];
   milestones: Milestone[];
   tasks: Task[];
   logs: TaskLog[];
+  todos: TodoItem[];
   lastSyncedAt: string | null;
 }
 

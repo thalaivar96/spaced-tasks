@@ -17,29 +17,45 @@ import {
   formatTime12HourFromISO,
   getLogicalDay,
 } from '../domain/dates.ts';
-import { getTodaySummary } from '../domain/schedule.ts';
+import { getTodaySummary, getTodayTodos } from '../domain/schedule.ts';
 import {
   addGoal,
   addMilestone,
   addTask,
+  addTodo,
+  clearCompletedTodos,
+  convertTodoToGoalTask,
   moveMilestoneOrder,
   removeTaskLogById,
   setGoalStatus,
   softDeleteGoal,
   softDeleteMilestone,
   softDeleteTask,
+  softDeleteTodo,
   toggleTaskLog,
+  toggleTodo,
+  toggleTodoPin,
   updateGoal,
   updateMilestone,
   updateTask,
+  updateTodo,
 } from '../domain/store.ts';
-import type { Goal, GoalProgress, GoalStatus, Milestone, Task, TasksStore } from '../domain/types.ts';
-import { iconCheck, iconEdit, iconGemini, iconTrash } from './icons.ts';
+import type {
+  Goal,
+  GoalProgress,
+  GoalStatus,
+  Milestone,
+  Task,
+  TasksStore,
+  TodoItem,
+} from '../domain/types.ts';
+import { iconCheck, iconEdit, iconGemini, iconPin, iconTrash } from './icons.ts';
 import {
   openConfirmDeleteSheet,
   openGoalSheet,
   openMilestoneSheet,
   openTaskSheet,
+  openTodoSheet,
 } from './modals.ts';
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -131,28 +147,49 @@ export function buildTodayView(ctx: ViewContext): HTMLElement {
   band.appendChild(right);
   root.appendChild(band);
 
+  const storeSnapshot = store;
+  const todayTodos = getTodayTodos(storeSnapshot, logicalToday);
+
   const activeGoalCount = store.goals.filter(
     (g) => g.deletedAt === null && g.status === 'active'
   ).length;
 
-  if (summary.totalCount === 0) {
+  if (summary.totalCount === 0 && todayTodos.length === 0) {
     if (activeGoalCount === 0) {
-      root.appendChild(
-        buildEmptyState('0 active goals.', 'ADD GOAL', () => {
-          openGoalSheet({
-            onSave: (input) => {
-              const res = addGoal(ctx.getStore(), input);
-              ctx.commitStore(res.store);
-              showToast('Goal saved');
-              ctx.navigate(`goals/${res.goal.id}`);
-            },
-          });
-        })
-      );
+      const box = el('div', 'empty-state');
+      box.appendChild(el('p', 'empty-state-text', '0 active goals or due to-dos.'));
+      const btnRow = el('div', 'empty-state-actions');
+      const addGoalBtn = el('button', 'btn btn-primary btn-compact', 'ADD GOAL');
+      addGoalBtn.type = 'button';
+      addGoalBtn.addEventListener('click', () => {
+        openGoalSheet({
+          onSave: (input) => {
+            const res = addGoal(ctx.getStore(), input);
+            ctx.commitStore(res.store);
+            showToast('Goal saved');
+            ctx.navigate(`goals/${res.goal.id}`);
+          },
+        });
+      });
+      const openTodoBtn = el('button', 'btn btn-outline btn-compact', 'OPEN TO-DO');
+      openTodoBtn.type = 'button';
+      openTodoBtn.addEventListener('click', () => ctx.navigate('todo'));
+      btnRow.append(addGoalBtn, openTodoBtn);
+      box.appendChild(btnRow);
+      root.appendChild(box);
     } else {
-      root.appendChild(
-        buildEmptyState('0 tasks due today.', 'OPEN GOALS', () => ctx.navigate('goals'))
-      );
+      const box = el('div', 'empty-state');
+      box.appendChild(el('p', 'empty-state-text', '0 tasks or to-dos due today.'));
+      const btnRow = el('div', 'empty-state-actions');
+      const openGoalsBtn = el('button', 'btn btn-primary btn-compact', 'OPEN GOALS');
+      openGoalsBtn.type = 'button';
+      openGoalsBtn.addEventListener('click', () => ctx.navigate('goals'));
+      const openTodoBtn = el('button', 'btn btn-outline btn-compact', 'OPEN TO-DO');
+      openTodoBtn.type = 'button';
+      openTodoBtn.addEventListener('click', () => ctx.navigate('todo'));
+      btnRow.append(openGoalsBtn, openTodoBtn);
+      box.appendChild(btnRow);
+      root.appendChild(box);
     }
     return root;
   }
@@ -216,6 +253,413 @@ export function buildTodayView(ctx: ViewContext): HTMLElement {
       list.appendChild(row);
     }
 
+    block.appendChild(list);
+    root.appendChild(block);
+  }
+
+  if (todayTodos.length > 0) {
+    const todoDoneCount = todayTodos.filter((t) => t.completedAt !== null).length;
+    const block = el('section', 'group-block');
+    const head = el('div', 'group-header');
+    head.appendChild(el('h2', 'group-title', 'TO-DO'));
+    head.appendChild(el('span', 'group-count mono', `${todoDoneCount} / ${todayTodos.length}`));
+    block.appendChild(head);
+
+    const list = el('div', 'task-list');
+    for (const todo of todayTodos) {
+      const isDone = todo.completedAt !== null;
+      const row = el('button', `task-row${isDone ? ' is-done' : ''}`);
+      row.type = 'button';
+      row.setAttribute('aria-pressed', String(isDone));
+
+      const checkBox = el('span', 'task-check');
+      if (isDone) {
+        checkBox.appendChild(iconCheck(14));
+      }
+      row.appendChild(checkBox);
+
+      const body = el('div', 'task-body');
+      body.appendChild(el('span', 'task-title', todo.title));
+
+      const metaParts: string[] = ['TO-DO'];
+      if (todo.pinned) metaParts.push('PINNED');
+      if (todo.dueDate) {
+        metaParts.push(
+          todo.dueDate < logicalToday && !isDone
+            ? `OVERDUE ${formatDayDDMMYYYY(todo.dueDate)}`
+            : `DUE ${formatDayDDMMYYYY(todo.dueDate)}`
+        );
+      }
+      body.appendChild(el('span', 'task-meta mono', metaParts.join(' · ')));
+      if (todo.notes) {
+        body.appendChild(el('span', 'todo-note-line', todo.notes));
+      }
+      row.appendChild(body);
+
+      row.addEventListener('click', () => {
+        const res = toggleTodo(ctx.getStore(), todo.id, logicalToday);
+        ctx.commitStore(res.store);
+        ctx.rerender();
+        showToast(res.done ? 'Done' : 'Undone', {
+          actionLabel: 'UNDO',
+          onAction: () => {
+            ctx.commitStore(res.snapshot);
+            ctx.rerender();
+          },
+        });
+      });
+
+      list.appendChild(row);
+    }
+
+    block.appendChild(list);
+    root.appendChild(block);
+  }
+
+  return root;
+}
+
+/* =========================================================================
+ * TO-DO LIST VIEW (Quick-add, Pinned/Due/Upcoming/Inbox, Details & Move)
+ * ========================================================================= */
+export type TodoFilter = 'open' | 'done';
+
+export function buildTodoView(
+  ctx: ViewContext,
+  filterStatus: TodoFilter,
+  onFilterChange: (next: TodoFilter) => void
+): HTMLElement {
+  const root = el('div', 'tasks-view');
+  const store = ctx.getStore();
+  const logicalToday = getLogicalDay();
+  const allTodos = (store.todos ?? []).filter((t) => t.deletedAt === null);
+  const openTodos = allTodos.filter((t) => t.completedAt === null);
+  const doneTodos = allTodos
+    .filter((t) => t.completedAt !== null)
+    .slice()
+    .sort((a, b) => (b.completedAt ?? '').localeCompare(a.completedAt ?? ''));
+
+  const activeGoals = store.goals
+    .filter((g) => g.deletedAt === null && g.status === 'active')
+    .slice()
+    .sort((a, b) => a.deadline.localeCompare(b.deadline) || a.createdAt.localeCompare(b.createdAt));
+
+  const toolbar = el('div', 'toolbar-row');
+  const seg = el('div', 'segmented-control');
+  const openBtn = el(
+    'button',
+    `segmented-item mono${filterStatus === 'open' ? ' is-active' : ''}`,
+    `OPEN (${openTodos.length})`
+  );
+  openBtn.type = 'button';
+  openBtn.addEventListener('click', () => onFilterChange('open'));
+
+  const doneBtn = el(
+    'button',
+    `segmented-item mono${filterStatus === 'done' ? ' is-active' : ''}`,
+    `DONE (${doneTodos.length})`
+  );
+  doneBtn.type = 'button';
+  doneBtn.addEventListener('click', () => onFilterChange('done'));
+  seg.append(openBtn, doneBtn);
+  toolbar.appendChild(seg);
+
+  if (filterStatus === 'done') {
+    const clearBtn = el(
+      'button',
+      'btn btn-outline btn-compact btn-danger-outline',
+      'CLEAR DONE'
+    );
+    clearBtn.type = 'button';
+    clearBtn.disabled = doneTodos.length === 0;
+    clearBtn.addEventListener('click', () => {
+      openConfirmDeleteSheet({
+        title: 'CLEAR COMPLETED',
+        message: `Clear all ${doneTodos.length} completed to-do item${doneTodos.length === 1 ? '' : 's'}?`,
+        confirmLabel: 'CLEAR',
+        onConfirm: () => {
+          const res = clearCompletedTodos(ctx.getStore());
+          if (res.clearedCount === 0) return;
+          ctx.commitStore(res.store);
+          ctx.rerender();
+          showToast('Completed cleared', {
+            actionLabel: 'UNDO',
+            onAction: () => {
+              ctx.commitStore(res.snapshot);
+              ctx.rerender();
+            },
+          });
+        },
+      });
+    });
+    toolbar.appendChild(clearBtn);
+  } else {
+    const detailsNewBtn = el('button', 'btn btn-outline btn-compact');
+    detailsNewBtn.type = 'button';
+    detailsNewBtn.appendChild(iconPlus(13));
+    detailsNewBtn.appendChild(document.createTextNode('DETAILS'));
+    detailsNewBtn.addEventListener('click', () => {
+      openTodoSheet({
+        onSave: (input) => {
+          const res = addTodo(ctx.getStore(), input);
+          ctx.commitStore(res.store);
+          ctx.rerender();
+          showToast('To-do saved');
+        },
+      });
+    });
+    toolbar.appendChild(detailsNewBtn);
+  }
+  root.appendChild(toolbar);
+
+  let quickInputRef: HTMLInputElement | null = null;
+
+  if (filterStatus === 'open') {
+    let quickPinned = false;
+    const quickForm = el('form', 'todo-quick-add');
+    quickForm.noValidate = true;
+
+    const quickInput = el('input', 'field-input todo-quick-input');
+    quickInput.type = 'text';
+    quickInput.placeholder = 'Add a to-do...';
+    quickInput.maxLength = 140;
+    quickInput.setAttribute('aria-label', 'Add a to-do');
+    quickInputRef = quickInput;
+
+    const quickPinBtn = el('button', 'icon-btn todo-pin-btn');
+    quickPinBtn.type = 'button';
+    quickPinBtn.setAttribute('aria-label', 'Pin new to-do to Today');
+    quickPinBtn.setAttribute('aria-pressed', 'false');
+    quickPinBtn.appendChild(iconPin(15));
+    quickPinBtn.addEventListener('click', () => {
+      quickPinned = !quickPinned;
+      quickPinBtn.classList.toggle('is-pinned', quickPinned);
+      quickPinBtn.setAttribute('aria-pressed', String(quickPinned));
+    });
+
+    const addBtn = el('button', 'btn btn-primary btn-compact', 'ADD');
+    addBtn.type = 'submit';
+
+    quickForm.append(quickInput, quickPinBtn, addBtn);
+    quickForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const title = quickInput.value.trim();
+      if (!title) {
+        quickInput.focus();
+        return;
+      }
+      const res = addTodo(ctx.getStore(), {
+        title,
+        pinned: quickPinned,
+      });
+      ctx.commitStore(res.store);
+      ctx.rerender();
+      showToast('To-do added');
+      requestAnimationFrame(() => {
+        const nextInput = document.querySelector<HTMLInputElement>('.todo-quick-input');
+        nextInput?.focus();
+      });
+    });
+
+    root.appendChild(quickForm);
+  }
+
+  const renderTodoRow = (todo: TodoItem): HTMLElement => {
+    const isDone = todo.completedAt !== null;
+    const row = el('div', `todo-row${isDone ? ' is-done' : ''}`);
+
+    const checkBtn = el('button', 'todo-check-btn');
+    checkBtn.type = 'button';
+    checkBtn.setAttribute('aria-pressed', String(isDone));
+    checkBtn.setAttribute(
+      'aria-label',
+      `${isDone ? 'Mark open' : 'Mark done'}: ${todo.title}`
+    );
+
+    const checkBox = el('span', 'task-check');
+    if (isDone) {
+      checkBox.appendChild(iconCheck(14));
+    }
+    checkBtn.appendChild(checkBox);
+
+    const body = el('div', 'task-body');
+    body.appendChild(el('span', 'task-title', todo.title));
+
+    const metaParts: string[] = [];
+    if (todo.pinned && !isDone) metaParts.push('PINNED');
+    if (todo.dueDate) {
+      metaParts.push(
+        todo.dueDate < logicalToday && !isDone
+          ? `OVERDUE · ${formatDayDDMMYYYY(todo.dueDate)}`
+          : `DUE ${formatDayDDMMYYYY(todo.dueDate)}`
+      );
+    }
+    if (isDone && todo.completedDay) {
+      metaParts.push(`DONE ${formatDayDDMMYYYY(todo.completedDay)}`);
+    }
+    if (metaParts.length > 0) {
+      body.appendChild(el('span', 'task-meta mono', metaParts.join(' · ')));
+    }
+    if (todo.notes) {
+      body.appendChild(el('span', 'todo-note-line', todo.notes));
+    }
+
+    checkBtn.appendChild(body);
+    checkBtn.addEventListener('click', () => {
+      const res = toggleTodo(ctx.getStore(), todo.id, logicalToday);
+      ctx.commitStore(res.store);
+      ctx.rerender();
+      showToast(res.done ? 'Done' : 'Undone', {
+        actionLabel: 'UNDO',
+        onAction: () => {
+          ctx.commitStore(res.snapshot);
+          ctx.rerender();
+        },
+      });
+    });
+
+    const rowBtns = el('div', 'row-actions');
+
+    if (!isDone) {
+      const pinBtn = el('button', `icon-btn todo-pin-btn${todo.pinned ? ' is-pinned' : ''}`);
+      pinBtn.type = 'button';
+      pinBtn.setAttribute('aria-pressed', String(todo.pinned));
+      pinBtn.setAttribute(
+        'aria-label',
+        todo.pinned ? `Unpin ${todo.title} from Today` : `Pin ${todo.title} to Today`
+      );
+      pinBtn.appendChild(iconPin(15));
+      pinBtn.addEventListener('click', () => {
+        ctx.commitStore(toggleTodoPin(ctx.getStore(), todo.id));
+        ctx.rerender();
+        showToast(todo.pinned ? 'Unpinned from Today' : 'Pinned to Today');
+      });
+      rowBtns.appendChild(pinBtn);
+    }
+
+    const editBtn = el('button', 'icon-btn');
+    editBtn.type = 'button';
+    editBtn.setAttribute('aria-label', `Edit ${todo.title}`);
+    editBtn.appendChild(iconEdit(15));
+    editBtn.addEventListener('click', () => {
+      openTodoSheet({
+        todo,
+        activeGoals,
+        onSave: (input) => {
+          ctx.commitStore(updateTodo(ctx.getStore(), todo.id, input));
+          ctx.rerender();
+          showToast('To-do updated');
+        },
+        onMoveToGoal: (goalId) => {
+          const res = convertTodoToGoalTask(ctx.getStore(), todo.id, goalId, logicalToday);
+          if (!res.task) return;
+          ctx.commitStore(res.store);
+          ctx.rerender();
+          showToast('Moved to goal', {
+            actionLabel: 'UNDO',
+            onAction: () => {
+              ctx.commitStore(res.snapshot);
+              ctx.rerender();
+            },
+          });
+        },
+      });
+    });
+
+    const delBtn = el('button', 'icon-btn');
+    delBtn.type = 'button';
+    delBtn.setAttribute('aria-label', `Delete ${todo.title}`);
+    delBtn.appendChild(iconTrash(15));
+    delBtn.addEventListener('click', () => {
+      openConfirmDeleteSheet({
+        title: 'DELETE TO-DO',
+        message: `Delete "${todo.title}"?`,
+        onConfirm: () => {
+          const res = softDeleteTodo(ctx.getStore(), todo.id);
+          ctx.commitStore(res.store);
+          ctx.rerender();
+          showToast('To-do deleted', {
+            actionLabel: 'UNDO',
+            onAction: () => {
+              ctx.commitStore(res.snapshot);
+              ctx.rerender();
+            },
+          });
+        },
+      });
+    });
+
+    rowBtns.append(editBtn, delBtn);
+    row.append(checkBtn, rowBtns);
+    return row;
+  };
+
+  if (filterStatus === 'done') {
+    if (doneTodos.length === 0) {
+      root.appendChild(
+        buildEmptyState('0 completed to-dos.', 'SHOW OPEN', () => onFilterChange('open'))
+      );
+      return root;
+    }
+    const block = el('section', 'group-block');
+    const head = el('div', 'group-header');
+    head.appendChild(el('h2', 'group-title', 'COMPLETED'));
+    head.appendChild(el('span', 'group-count mono', `${doneTodos.length} · 24H AUTO-CLEAR`));
+    block.appendChild(head);
+
+    const list = el('div', 'task-list');
+    for (const todo of doneTodos) {
+      list.appendChild(renderTodoRow(todo));
+    }
+    block.appendChild(list);
+    root.appendChild(block);
+    return root;
+  }
+
+  if (openTodos.length === 0) {
+    root.appendChild(
+      buildEmptyState('0 open to-dos.', 'ADD TO-DO', () => {
+        quickInputRef?.focus();
+      })
+    );
+    return root;
+  }
+
+  const sortTodos = (list: TodoItem[]): TodoItem[] =>
+    list.slice().sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      const dueA = a.dueDate ?? '9999-12-31';
+      const dueB = b.dueDate ?? '9999-12-31';
+      if (dueA !== dueB) return dueA.localeCompare(dueB);
+      return a.createdAt.localeCompare(b.createdAt);
+    });
+
+  const pinnedOrDue = sortTodos(
+    openTodos.filter((t) => t.pinned || (t.dueDate !== null && t.dueDate <= logicalToday))
+  );
+  const upcoming = sortTodos(
+    openTodos.filter((t) => !t.pinned && t.dueDate !== null && t.dueDate > logicalToday)
+  );
+  const inbox = sortTodos(openTodos.filter((t) => !t.pinned && t.dueDate === null));
+
+  const sections: { label: string; items: TodoItem[] }[] = [
+    { label: 'PINNED / DUE', items: pinnedOrDue },
+    { label: 'UPCOMING', items: upcoming },
+    { label: 'INBOX', items: inbox },
+  ];
+
+  for (const sec of sections) {
+    if (sec.items.length === 0) continue;
+    const block = el('section', 'group-block');
+    const head = el('div', 'group-header');
+    head.appendChild(el('h2', 'group-title', sec.label));
+    head.appendChild(el('span', 'group-count mono', String(sec.items.length)));
+    block.appendChild(head);
+
+    const list = el('div', 'task-list');
+    for (const todo of sec.items) {
+      list.appendChild(renderTodoRow(todo));
+    }
     block.appendChild(list);
     root.appendChild(block);
   }
@@ -355,19 +799,13 @@ export function buildGoalDetailView(ctx: ViewContext, goal: Goal): HTMLElement {
   const progress = computeGoalProgress(store, goal);
 
   const head = el('section', 'detail-head');
-  head.appendChild(el('h1', 'detail-title', goal.title));
-  head.appendChild(
-    el(
-      'p',
-      'detail-meta mono',
-      `DEADLINE ${formatDayDDMMYYYY(goal.deadline)} · ${goal.status.toUpperCase()} · ${tasks.length} TASKS`
-    )
-  );
-  head.appendChild(buildProgressBlock(progress));
+  const titleRow = el('div', 'detail-title-row');
+  titleRow.appendChild(el('h1', 'detail-title', goal.title));
 
-  const actions = el('div', 'detail-actions');
-  const editGoalBtn = el('button', 'btn btn-outline btn-chip', 'EDIT');
+  const editGoalBtn = el('button', 'icon-btn detail-title-edit');
   editGoalBtn.type = 'button';
+  editGoalBtn.setAttribute('aria-label', `Edit ${goal.title}`);
+  editGoalBtn.appendChild(iconEdit(16));
   editGoalBtn.addEventListener('click', () => {
     openGoalSheet({
       goal,
@@ -378,6 +816,19 @@ export function buildGoalDetailView(ctx: ViewContext, goal: Goal): HTMLElement {
       },
     });
   });
+  titleRow.appendChild(editGoalBtn);
+  head.appendChild(titleRow);
+
+  head.appendChild(
+    el(
+      'p',
+      'detail-meta mono',
+      `DEADLINE ${formatDayDDMMYYYY(goal.deadline)} · ${goal.status.toUpperCase()} · ${tasks.length} TASKS`
+    )
+  );
+  head.appendChild(buildProgressBlock(progress));
+
+  const actions = el('div', 'detail-actions');
 
   const archiveBtn = el(
     'button',
@@ -440,9 +891,9 @@ export function buildGoalDetailView(ctx: ViewContext, goal: Goal): HTMLElement {
     replanBtn.addEventListener('click', () => {
       ctx.navigate(`goals/${goal.id}/replan`);
     });
-    actions.append(editGoalBtn, archiveBtn, delGoalBtn, createPlanBtn, replanBtn);
+    actions.append(archiveBtn, delGoalBtn, createPlanBtn, replanBtn);
   } else {
-    actions.append(editGoalBtn, archiveBtn, delGoalBtn, createPlanBtn);
+    actions.append(archiveBtn, delGoalBtn, createPlanBtn);
   }
   head.appendChild(actions);
   root.appendChild(head);

@@ -1,6 +1,15 @@
-import { isValidDayString } from './dates.ts';
+import { getLogicalDay, isValidDayString } from './dates.ts';
 import { isLogActive } from './schedule.ts';
-import type { Goal, GoalStatus, Milestone, Task, TaskLog, TasksStore, TaskType } from './types.ts';
+import type {
+  Goal,
+  GoalStatus,
+  Milestone,
+  Task,
+  TaskLog,
+  TasksStore,
+  TaskType,
+  TodoItem,
+} from './types.ts';
 
 export function getStoreStorageKey(username: string): string {
   const normalized = String(username || 'local').trim().toLowerCase();
@@ -19,6 +28,7 @@ export function createEmptyStore(): TasksStore {
     milestones: [],
     tasks: [],
     logs: [],
+    todos: [],
     lastSyncedAt: null,
   };
 }
@@ -34,6 +44,7 @@ function parseStoreJson(raw: string | null): TasksStore | null {
       milestones: Array.isArray(parsed.milestones) ? parsed.milestones : [],
       tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
       logs: Array.isArray(parsed.logs) ? parsed.logs : [],
+      todos: Array.isArray(parsed.todos) ? parsed.todos : [],
       lastSyncedAt: typeof parsed.lastSyncedAt === 'string' ? parsed.lastSyncedAt : null,
     };
   } catch {
@@ -557,6 +568,277 @@ function reconcileRecordList<T extends { id: string; updatedAt: string }>(
   return out;
 }
 
+export interface TodoInput {
+  title: string;
+  dueDate?: string | null;
+  pinned?: boolean;
+  notes?: string | null;
+}
+
+export function validateTodoInput(input: TodoInput): string | null {
+  if (!input.title.trim()) return 'Title required';
+  if (input.dueDate !== undefined && input.dueDate !== null && input.dueDate !== '') {
+    if (!isValidDayString(input.dueDate)) return 'Due date must be DD/MM/YYYY';
+  }
+  return null;
+}
+
+function normalizeTodoInput(input: TodoInput): {
+  title: string;
+  dueDate: string | null;
+  pinned: boolean;
+  notes: string | null;
+} {
+  const rawDue = input.dueDate ? input.dueDate.trim() : '';
+  const rawNotes = input.notes ? input.notes.trim() : '';
+  return {
+    title: input.title.trim(),
+    dueDate: rawDue ? rawDue : null,
+    pinned: Boolean(input.pinned),
+    notes: rawNotes ? rawNotes : null,
+  };
+}
+
+export function addTodo(
+  store: TasksStore,
+  rawInput: TodoInput,
+  now: Date = new Date()
+): { store: TasksStore; todo: TodoItem } {
+  const input = normalizeTodoInput(rawInput);
+  const ts = now.toISOString();
+  const todo: TodoItem = {
+    id: makeId('todo'),
+    title: input.title,
+    dueDate: input.dueDate,
+    pinned: input.pinned,
+    notes: input.notes,
+    completedAt: null,
+    completedDay: null,
+    createdAt: ts,
+    updatedAt: ts,
+    deletedAt: null,
+  };
+  return {
+    todo,
+    store: {
+      ...store,
+      todos: [...(store.todos ?? []), todo],
+    },
+  };
+}
+
+export function updateTodo(
+  store: TasksStore,
+  todoId: string,
+  rawInput: TodoInput,
+  now: Date = new Date()
+): TasksStore {
+  const input = normalizeTodoInput(rawInput);
+  const ts = now.toISOString();
+  return {
+    ...store,
+    todos: (store.todos ?? []).map((t) =>
+      t.id === todoId
+        ? {
+            ...t,
+            title: input.title,
+            dueDate: input.dueDate,
+            pinned: input.pinned,
+            notes: input.notes,
+            updatedAt: ts,
+          }
+        : t
+    ),
+  };
+}
+
+export function toggleTodo(
+  store: TasksStore,
+  todoId: string,
+  logicalDay: string = getLogicalDay(),
+  now: Date = new Date()
+): { store: TasksStore; done: boolean; snapshot: TasksStore } {
+  const todos = store.todos ?? [];
+  const existing = todos.find((t) => t.id === todoId && t.deletedAt === null);
+  if (!existing) {
+    return { store, done: false, snapshot: store };
+  }
+  const ts = now.toISOString();
+  const nextDone = existing.completedAt === null;
+  const snapshot = store;
+  const nextTodos = todos.map((t) =>
+    t.id === todoId
+      ? {
+          ...t,
+          completedAt: nextDone ? ts : null,
+          completedDay: nextDone ? logicalDay : null,
+          updatedAt: ts,
+        }
+      : t
+  );
+  return {
+    done: nextDone,
+    snapshot,
+    store: {
+      ...store,
+      todos: nextTodos,
+    },
+  };
+}
+
+export function toggleTodoPin(
+  store: TasksStore,
+  todoId: string,
+  now: Date = new Date()
+): TasksStore {
+  const ts = now.toISOString();
+  return {
+    ...store,
+    todos: (store.todos ?? []).map((t) =>
+      t.id === todoId && t.deletedAt === null
+        ? { ...t, pinned: !t.pinned, updatedAt: ts }
+        : t
+    ),
+  };
+}
+
+export function softDeleteTodo(
+  store: TasksStore,
+  todoId: string,
+  now: Date = new Date()
+): { store: TasksStore; snapshot: TasksStore } {
+  const ts = now.toISOString();
+  const snapshot = store;
+  return {
+    snapshot,
+    store: {
+      ...store,
+      todos: (store.todos ?? []).map((t) =>
+        t.id === todoId ? { ...t, deletedAt: ts, updatedAt: ts } : t
+      ),
+    },
+  };
+}
+
+export function clearCompletedTodos(
+  store: TasksStore,
+  now: Date = new Date()
+): { store: TasksStore; clearedCount: number; snapshot: TasksStore } {
+  const ts = now.toISOString();
+  const snapshot = store;
+  let clearedCount = 0;
+  const nextTodos = (store.todos ?? []).map((t) => {
+    if (t.deletedAt === null && t.completedAt !== null) {
+      clearedCount += 1;
+      return { ...t, deletedAt: ts, updatedAt: ts };
+    }
+    return t;
+  });
+  return {
+    clearedCount,
+    snapshot,
+    store: clearedCount > 0 ? { ...store, todos: nextTodos } : store,
+  };
+}
+
+export const TODO_AUTO_DELETE_MS = 24 * 60 * 60 * 1000;
+
+export function getTodoLastTouchedMs(todo: TodoItem): number | null {
+  if (todo.completedAt === null) return null;
+  const completedMs = Date.parse(todo.completedAt);
+  const updatedMs = Date.parse(todo.updatedAt);
+  if (!Number.isFinite(completedMs) && !Number.isFinite(updatedMs)) return null;
+  if (!Number.isFinite(completedMs)) return updatedMs;
+  if (!Number.isFinite(updatedMs)) return completedMs;
+  return Math.max(completedMs, updatedMs);
+}
+
+export function pruneExpiredCompletedTodos(
+  store: TasksStore,
+  now: Date = new Date()
+): { store: TasksStore; prunedCount: number } {
+  const todos = store.todos ?? [];
+  const nowMs = now.getTime();
+  const ts = now.toISOString();
+  let prunedCount = 0;
+
+  const nextTodos = todos.map((todo) => {
+    if (todo.deletedAt !== null || todo.completedAt === null) return todo;
+    const lastTouchedMs = getTodoLastTouchedMs(todo);
+    if (lastTouchedMs === null) return todo;
+    if (nowMs - lastTouchedMs >= TODO_AUTO_DELETE_MS) {
+      prunedCount += 1;
+      return {
+        ...todo,
+        deletedAt: ts,
+        updatedAt: ts,
+      };
+    }
+    return todo;
+  });
+
+  return prunedCount > 0
+    ? { store: { ...store, todos: nextTodos }, prunedCount }
+    : { store, prunedCount: 0 };
+}
+
+export function getNextCompletedTodoExpiryMs(
+  store: TasksStore,
+  now: Date = new Date()
+): number | null {
+  const nowMs = now.getTime();
+  let minRemaining: number | null = null;
+  for (const todo of store.todos ?? []) {
+    if (todo.deletedAt !== null || todo.completedAt === null) continue;
+    const lastTouchedMs = getTodoLastTouchedMs(todo);
+    if (lastTouchedMs === null) continue;
+    const remaining = Math.max(0, lastTouchedMs + TODO_AUTO_DELETE_MS - nowMs);
+    if (minRemaining === null || remaining < minRemaining) {
+      minRemaining = remaining;
+    }
+  }
+  return minRemaining;
+}
+
+export function convertTodoToGoalTask(
+  store: TasksStore,
+  todoId: string,
+  goalId: string,
+  logicalDay: string = getLogicalDay(),
+  now: Date = new Date()
+): { store: TasksStore; task: Task | null; snapshot: TasksStore } {
+  const todos = store.todos ?? [];
+  const todo = todos.find((t) => t.id === todoId && t.deletedAt === null);
+  const goal = store.goals.find((g) => g.id === goalId && g.deletedAt === null);
+  if (!todo || !goal) {
+    return { store, task: null, snapshot: store };
+  }
+  const snapshot = store;
+  const scheduledDay = todo.dueDate ?? logicalDay;
+  const added = addTask(
+    store,
+    {
+      goalId: goal.id,
+      milestoneId: null,
+      title: todo.title,
+      type: 'once',
+      minutes: 20,
+      startDate: scheduledDay,
+      endDate: scheduledDay,
+      timesPerWeek: null,
+    },
+    now
+  );
+  const ts = now.toISOString();
+  const nextStore: TasksStore = {
+    ...added.store,
+    todos: (added.store.todos ?? []).map((t) =>
+      t.id === todoId ? { ...t, deletedAt: ts, updatedAt: ts } : t
+    ),
+  };
+  return { store: nextStore, task: added.task, snapshot };
+}
+
 /**
  * Reconcile a local commit against the previous store so UNDO snapshots
  * always win Last-Write-Wins (LWW) sync against older remote records.
@@ -588,6 +870,7 @@ export function reconcileStoreCommit(
     goals: reconcileRecordList(prev.goals, next.goals, nowMs, tombstoneDeleted),
     milestones: reconcileRecordList(prev.milestones, next.milestones, nowMs, tombstoneDeleted),
     tasks: reconcileRecordList(prev.tasks, next.tasks, nowMs, tombstoneDeleted),
+    todos: reconcileRecordList(prev.todos ?? [], next.todos ?? [], nowMs, tombstoneDeleted),
     logs: reconcileRecordList(prev.logs, next.logs, nowMs, (missingLog, ts) =>
       missingLog.undoneAt === null
         ? {

@@ -1,6 +1,15 @@
 import { isValidDayString } from './dates.ts';
 import { createEmptyStore } from './store.ts';
-import type { Goal, GoalStatus, Milestone, Task, TaskLog, TasksStore, TaskType } from './types.ts';
+import type {
+  Goal,
+  GoalStatus,
+  Milestone,
+  Task,
+  TaskLog,
+  TasksStore,
+  TaskType,
+  TodoItem,
+} from './types.ts';
 
 export const FIRESTORE_BASE_URL =
   'https://firestore.googleapis.com/v1/projects/spaced-2027/databases/(default)/documents';
@@ -116,6 +125,13 @@ export function firestoreTasksStoreUrl(
   baseUrl: string = FIRESTORE_BASE_URL
 ): string {
   return `${normalizeBaseUrl(baseUrl)}/accounts/${encodeURIComponent(username)}/tasks/store`;
+}
+
+export function firestoreTasksTodosUrl(
+  username: string,
+  baseUrl: string = FIRESTORE_BASE_URL
+): string {
+  return `${normalizeBaseUrl(baseUrl)}/accounts/${encodeURIComponent(username)}/tasks/todos`;
 }
 
 export function rtdbTasksPrefsUrl(
@@ -371,6 +387,74 @@ function parseTaskLogRecord(raw: unknown): TaskLog | null {
   };
 }
 
+function parseTodoRecord(raw: unknown): TodoItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const id = asStr(r.id);
+  const title = asStr(r.title);
+  const createdAt = asStr(r.createdAt);
+  const updatedAt = asStr(r.updatedAt);
+  if (!id || title === null || !createdAt || !updatedAt) {
+    return null;
+  }
+  const rawDue = asStr(r.dueDate);
+  const dueDate = rawDue && isValidDayString(rawDue) ? rawDue : null;
+  const rawCompletedDay = asStr(r.completedDay);
+  const completedDay = rawCompletedDay && isValidDayString(rawCompletedDay) ? rawCompletedDay : null;
+  return {
+    id,
+    title,
+    dueDate,
+    pinned: r.pinned === true,
+    notes: r.notes === null || r.notes === undefined ? null : String(r.notes),
+    completedAt: asStr(r.completedAt),
+    completedDay,
+    createdAt,
+    updatedAt,
+    deletedAt: asStr(r.deletedAt),
+  };
+}
+
+export function encodeFirestoreTodosDoc(
+  todos: TodoItem[],
+  now: Date = new Date()
+): FirestoreDocument {
+  let maxUpdatedAt = '';
+  for (const item of todos) {
+    if (item.updatedAt > maxUpdatedAt) maxUpdatedAt = item.updatedAt;
+  }
+  const updatedAt = maxUpdatedAt || now.toISOString();
+  const normalizedTodos = todos.map((t) => ({
+    id: t.id,
+    title: t.title,
+    dueDate: t.dueDate ?? null,
+    pinned: Boolean(t.pinned),
+    notes: t.notes ?? null,
+    completedAt: t.completedAt ?? null,
+    completedDay: t.completedDay ?? null,
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+    deletedAt: t.deletedAt ?? null,
+  }));
+
+  return {
+    fields: {
+      version: toFirestoreValue(1),
+      updatedAt: toFirestoreValue(updatedAt),
+      todos: toFirestoreValue(normalizedTodos),
+    },
+  };
+}
+
+export function decodeFirestoreTodosDoc(doc: FirestoreDocument): TodoItem[] | null {
+  if (!doc || typeof doc !== 'object' || !doc.fields || typeof doc.fields !== 'object') {
+    return null;
+  }
+  const rawTodos = fromFirestoreValue(doc.fields.todos);
+  if (!Array.isArray(rawTodos)) return null;
+  return rawTodos.map(parseTodoRecord).filter((t): t is TodoItem => t !== null);
+}
+
 export function encodeFirestoreTasksStore(
   store: TasksStore,
   now: Date = new Date()
@@ -432,6 +516,10 @@ export function decodeFirestoreTasksStore(doc: FirestoreDocument): TasksStore | 
     .filter((m): m is Milestone => m !== null);
   const tasks = rawTasks.map(parseTaskRecord).filter((t): t is Task => t !== null);
   const logs = rawLogs.map(parseTaskLogRecord).filter((l): l is TaskLog => l !== null);
+  const rawTodos = fromFirestoreValue(f.todos);
+  const todos = Array.isArray(rawTodos)
+    ? rawTodos.map(parseTodoRecord).filter((t): t is TodoItem => t !== null)
+    : [];
   const updatedAt = asStr(fromFirestoreValue(f.updatedAt));
 
   return {
@@ -440,6 +528,7 @@ export function decodeFirestoreTasksStore(doc: FirestoreDocument): TasksStore | 
     milestones,
     tasks,
     logs,
+    todos,
     lastSyncedAt: updatedAt,
   };
 }
@@ -515,6 +604,7 @@ export function mergeTasksStores(local: TasksStore, remote: TasksStore): StoreMe
   const msRes = mergeByIdLWW(local.milestones, remote.milestones);
   const tasksRes = mergeByIdLWW(local.tasks, remote.tasks);
   const logsRes = mergeByIdLWW(local.logs, remote.logs);
+  const todosRes = mergeByIdLWW(local.todos ?? [], remote.todos ?? []);
 
   return {
     merged: {
@@ -523,15 +613,21 @@ export function mergeTasksStores(local: TasksStore, remote: TasksStore): StoreMe
       milestones: msRes.merged,
       tasks: tasksRes.merged,
       logs: logsRes.merged,
+      todos: todosRes.merged,
       lastSyncedAt: local.lastSyncedAt,
     },
     changedLocal:
-      goalsRes.changedLocal || msRes.changedLocal || tasksRes.changedLocal || logsRes.changedLocal,
+      goalsRes.changedLocal ||
+      msRes.changedLocal ||
+      tasksRes.changedLocal ||
+      logsRes.changedLocal ||
+      todosRes.changedLocal,
     changedRemote:
       goalsRes.changedRemote ||
       msRes.changedRemote ||
       tasksRes.changedRemote ||
-      logsRes.changedRemote,
+      logsRes.changedRemote ||
+      todosRes.changedRemote,
   };
 }
 
@@ -807,6 +903,120 @@ export async function syncPreferencesWithRtdb(
   };
 }
 
+export interface FirestoreTodosSyncResult {
+  ok: boolean;
+  todos: TodoItem[];
+  changedLocal: boolean;
+  pushedRemote: boolean;
+  error?: string;
+}
+
+export async function syncTodosWithFirestore(
+  username: string,
+  localTodos: TodoItem[],
+  {
+    baseUrl = FIRESTORE_BASE_URL,
+    fetchImpl = fetch,
+    now = new Date(),
+  }: { baseUrl?: string; fetchImpl?: FetchImpl; now?: Date } = {}
+): Promise<FirestoreTodosSyncResult> {
+  const url = firestoreTasksTodosUrl(username, baseUrl);
+
+  let getRes: Response;
+  try {
+    getRes = await fetchWithTimeout(url, { method: 'GET' }, fetchImpl);
+  } catch {
+    return {
+      ok: false,
+      todos: localTodos,
+      changedLocal: false,
+      pushedRemote: false,
+      error: 'No connection',
+    };
+  }
+
+  let nextTodos = localTodos;
+  let changedLocal = false;
+  let needPush = false;
+
+  if (getRes.status === 404) {
+    if (localTodos.length > 0) {
+      needPush = true;
+    }
+  } else if (getRes.ok) {
+    let doc: FirestoreDocument;
+    try {
+      doc = (await getRes.json()) as FirestoreDocument;
+    } catch {
+      return {
+        ok: false,
+        todos: localTodos,
+        changedLocal: false,
+        pushedRemote: false,
+        error: 'No connection',
+      };
+    }
+    const remoteTodos = decodeFirestoreTodosDoc(doc);
+    if (remoteTodos) {
+      const mergedRes = mergeByIdLWW(localTodos, remoteTodos);
+      nextTodos = mergedRes.merged;
+      changedLocal = mergedRes.changedLocal;
+      needPush = mergedRes.changedRemote;
+    } else if (localTodos.length > 0) {
+      needPush = true;
+    }
+  } else {
+    return {
+      ok: false,
+      todos: localTodos,
+      changedLocal: false,
+      pushedRemote: false,
+      error: getRes.status === 403 ? 'Sync blocked' : 'No connection',
+    };
+  }
+
+  if (needPush) {
+    const encoded = encodeFirestoreTodosDoc(nextTodos, now);
+    let patchRes: Response;
+    try {
+      patchRes = await fetchWithTimeout(
+        url,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(encoded),
+        },
+        fetchImpl
+      );
+    } catch {
+      return {
+        ok: false,
+        todos: nextTodos,
+        changedLocal,
+        pushedRemote: false,
+        error: 'No connection',
+      };
+    }
+
+    if (!patchRes.ok) {
+      return {
+        ok: false,
+        todos: nextTodos,
+        changedLocal,
+        pushedRemote: false,
+        error: patchRes.status === 403 ? 'Sync blocked' : 'No connection',
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    todos: nextTodos,
+    changedLocal,
+    pushedRemote: needPush,
+  };
+}
+
 export async function syncUserSession({
   username,
   localStore,
@@ -824,8 +1034,13 @@ export async function syncUserSession({
   fetchImpl?: FetchImpl;
   now?: Date;
 }): Promise<FullSyncResult> {
-  const [storeResult, prefsResult] = await Promise.all([
+  const [storeResult, todosResult, prefsResult] = await Promise.all([
     syncTasksStoreWithFirestore(username, localStore, {
+      baseUrl: firestoreBaseUrl,
+      fetchImpl,
+      now,
+    }),
+    syncTodosWithFirestore(username, localStore.todos ?? [], {
       baseUrl: firestoreBaseUrl,
       fetchImpl,
       now,
@@ -837,12 +1052,30 @@ export async function syncUserSession({
     }),
   ]);
 
-  const ok = storeResult.ok && prefsResult.ok;
-  const error = !storeResult.ok ? storeResult.error : !prefsResult.ok ? prefsResult.error : undefined;
+  const combinedStoreResult: FirestoreSyncResult = {
+    ...storeResult,
+    store: {
+      ...storeResult.store,
+      todos: todosResult.todos,
+    },
+    changedLocal: storeResult.changedLocal || todosResult.changedLocal,
+    pushedRemote: storeResult.pushedRemote || todosResult.pushedRemote,
+  };
+
+  // Allow Goals/Tasks sync to succeed even if the shared project rules haven't added /tasks/todos yet.
+  const todosBlockingFailure = !todosResult.ok && todosResult.error !== 'Sync blocked';
+  const ok = storeResult.ok && prefsResult.ok && !todosBlockingFailure;
+  const error = !storeResult.ok
+    ? storeResult.error
+    : todosBlockingFailure
+      ? todosResult.error
+      : !prefsResult.ok
+        ? prefsResult.error
+        : undefined;
 
   return {
     ok,
-    storeResult,
+    storeResult: combinedStoreResult,
     prefsResult,
     syncedAt: ok ? storeResult.syncedAt ?? now.toISOString() : storeResult.syncedAt,
     error,

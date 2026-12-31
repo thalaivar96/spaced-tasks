@@ -35,7 +35,7 @@ html[data-theme='light'] {
   transform: none;
   bottom: max(12px, env(safe-area-inset-bottom));
   z-index: 30;
-  width: min(392px, calc(100% - 24px));
+  width: min(432px, calc(100% - 24px));
 }
 
 body.has-bottom-nav .toast-region {
@@ -47,6 +47,51 @@ body.has-bottom-nav .toast-region {
   flex-direction: column;
   gap: 18px;
   padding-top: 4px;
+}
+
+/* Compact button sizing for action chips, toolbar buttons, and row icon buttons */
+.tasks-view .btn-chip {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 10.5px;
+  gap: 5px;
+}
+
+.tasks-view .btn-chip svg {
+  width: 12px;
+  height: 12px;
+}
+
+.tasks-view .btn-compact {
+  height: 34px;
+  padding: 0 12px;
+  font-size: 11px;
+  gap: 6px;
+}
+
+.tasks-view .btn-compact svg {
+  width: 13px;
+  height: 13px;
+}
+
+.tasks-view .icon-btn {
+  width: 32px;
+  height: 32px;
+}
+
+.tasks-view .icon-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.tasks-view .segmented-control {
+  padding: 3px;
+}
+
+.tasks-view .segmented-item {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 10.5px;
 }
 
 /* Summary header band */
@@ -223,7 +268,7 @@ body.has-bottom-nav .toast-region {
 
 .toolbar-row .segmented-control {
   flex: 1 1 auto;
-  max-width: 210px;
+  max-width: 236px;
 }
 
 .goal-list {
@@ -319,12 +364,29 @@ body.has-bottom-nav .toast-region {
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.detail-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .detail-title {
   font-size: 20px;
   font-weight: 700;
   line-height: 1.25;
   color: var(--text-primary);
   overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.icon-btn.detail-title-edit {
+  flex-shrink: 0;
+}
+
+.icon-btn.detail-title-edit svg {
+  width: 16px;
+  height: 16px;
 }
 
 .detail-meta {
@@ -1118,5 +1180,101 @@ body.has-bottom-nav .toast-region {
   line-height: 1.45;
   color: var(--text-primary);
   overflow-wrap: anywhere;
+}
+
+.empty-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* =========================================================================
+ * TO-DO LIST VIEW & DETAILS SHEET
+ * ========================================================================= */
+.todo-quick-add {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.todo-quick-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  padding: 0 11px;
+  font-size: 13px;
+}
+
+.todo-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background-color 90ms ease, opacity 90ms ease;
+}
+
+.todo-row:hover {
+  background-color: var(--bg-surface-hover);
+}
+
+.todo-row.is-done {
+  opacity: 0.62;
+}
+
+.todo-check-btn {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+  padding: 2px 0;
+}
+
+.todo-row.is-done .task-title {
+  text-decoration: line-through;
+  color: var(--text-secondary);
+}
+
+.todo-note-line {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.todo-pin-btn.is-pinned {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background-color: var(--bg-surface);
+}
+
+.todo-pin-switch-row {
+  padding: 4px 0;
+}
+
+.todo-move-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.todo-move-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.todo-move-row .field-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 36px;
 }
 

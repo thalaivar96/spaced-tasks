@@ -27,7 +27,13 @@ import {
 } from '@spaced/core';
 import { HEATMAP_PAGE_COUNT } from './domain/analytics.ts';
 import { formatDayTimeDDMMYYYY, getLogicalDay } from './domain/dates.ts';
-import { loadTasksStore, reconcileStoreCommit, saveTasksStore } from './domain/store.ts';
+import {
+  getNextCompletedTodoExpiryMs,
+  loadTasksStore,
+  pruneExpiredCompletedTodos,
+  reconcileStoreCommit,
+  saveTasksStore,
+} from './domain/store.ts';
 import {
   isCloudSyncEnabled,
   mergeTasksStores,
@@ -38,6 +44,7 @@ import {
   type TasksPreferences,
 } from './domain/sync.ts';
 import type { GoalStatus, TasksStore } from './domain/types.ts';
+import { iconChecklist } from './ui/icons.ts';
 import {
   buildImportPlanView,
   createInitialImportState,
@@ -48,6 +55,8 @@ import {
   buildGoalDetailView,
   buildGoalsView,
   buildTodayView,
+  buildTodoView,
+  type TodoFilter,
 } from './ui/views.ts';
 
 const APP_VERSION = 'v0.6.0';
@@ -100,6 +109,7 @@ watchInstallPrompt({
 });
 
 let goalsFilter: GoalStatus = 'active';
+let todoFilter: TodoFilter = 'open';
 let heatmapFullYear = readHeatmapFullYear();
 let cloudSyncEnabled = isCloudSyncEnabled();
 let activityPageIndex = HEATMAP_PAGE_COUNT - 1; // Latest 4 months (page 3/3)
@@ -119,11 +129,45 @@ let syncDebounceTimer: number | null = null;
 let lastSyncError: string | null = null;
 let initialSyncUsername: string | null = null;
 let lastVisibilitySyncMs = 0;
+let todoPruneTimer: number | null = null;
+
+function clearTodoPruneTimer(): void {
+  if (todoPruneTimer !== null) {
+    window.clearTimeout(todoPruneTimer);
+    todoPruneTimer = null;
+  }
+}
+
+function scheduleNextTodoPrune(username: string, store: TasksStore): void {
+  clearTodoPruneTimer();
+  const remainingMs = getNextCompletedTodoExpiryMs(store);
+  if (remainingMs === null) return;
+  const delay = Math.min(remainingMs + 50, 2147483647);
+  todoPruneTimer = window.setTimeout(() => {
+    todoPruneTimer = null;
+    const session = readSession();
+    if (!session || session.username !== username) return;
+    ensureUserStore(username);
+    const sheetOpen = Boolean(document.querySelector('.sheet-backdrop'));
+    const goalSub = router.getRoute() === 'goals' ? getGoalSubRouteFromHash() : null;
+    if (!sheetOpen && !goalSub?.isImport) {
+      render();
+    }
+  }, delay);
+}
 
 function ensureUserStore(username: string): TasksStore {
   if (activeUsername !== username || !storeCache) {
     activeUsername = username;
     storeCache = loadTasksStore(username);
+  }
+  const pruned = pruneExpiredCompletedTodos(storeCache);
+  if (pruned.prunedCount > 0) {
+    storeCache = pruned.store;
+    saveTasksStore(username, pruned.store);
+    if (cloudSyncEnabled) {
+      scheduleCloudSync(username, 650);
+    }
   }
   return storeCache;
 }
@@ -142,6 +186,7 @@ function commitUserStore(username: string, next: TasksStore): void {
   activeUsername = username;
   storeCache = reconciled;
   saveTasksStore(username, reconciled);
+  scheduleNextTodoPrune(username, reconciled);
   if (cloudSyncEnabled) {
     scheduleCloudSync(username, 650);
   }
@@ -225,22 +270,27 @@ async function runCloudSync(
     const latestLocal = ensureUserStore(username);
     const postMerge = mergeTasksStores(latestLocal, res.storeResult.store);
     const nextSyncedAt = res.storeResult.syncedAt ?? latestLocal.lastSyncedAt;
-    const mergedStore: TasksStore = {
+    const rawMergedStore: TasksStore = {
       ...postMerge.merged,
       lastSyncedAt: nextSyncedAt,
     };
+    const postPrune = pruneExpiredCompletedTodos(rawMergedStore);
+    const mergedStore = postPrune.store;
+    const changedLocal = postMerge.changedLocal || postPrune.prunedCount > 0;
+    const changedRemote = postMerge.changedRemote || postPrune.prunedCount > 0;
 
-    if (postMerge.changedLocal || mergedStore.lastSyncedAt !== latestLocal.lastSyncedAt) {
+    if (changedLocal || mergedStore.lastSyncedAt !== latestLocal.lastSyncedAt) {
       activeUsername = username;
       storeCache = mergedStore;
       saveTasksStore(username, mergedStore);
+      scheduleNextTodoPrune(username, mergedStore);
     }
 
-    if (postMerge.changedRemote) {
+    if (changedRemote) {
       syncQueued = true;
     }
 
-    if (postMerge.changedLocal) {
+    if (changedLocal) {
       shouldRerender = true;
     }
 
@@ -320,7 +370,7 @@ function navigateToHash(path: string): void {
 }
 
 const router = createHashRouter({
-  routes: ['today', 'goals', 'activity', 'about'],
+  routes: ['today', 'todo', 'goals', 'activity', 'about'],
   defaultRoute: 'today',
   onChange: () => render(),
 });
@@ -563,6 +613,7 @@ function ensurePersistentDock(): FloatingNavBar {
     persistentDock = createFloatingNavBar({
       items: [
         { id: 'today', label: 'TODAY', icon: () => iconHome(18) },
+        { id: 'todo', label: 'TO-DO', icon: () => iconChecklist(18) },
         { id: 'goals', label: 'GOALS', icon: () => iconLayers(18) },
         { id: 'activity', label: 'ACTIVITY', icon: () => iconCalendar(18) },
       ],
@@ -638,6 +689,7 @@ function render(): void {
 
   if (!session) {
     cancelPendingCloudSync();
+    clearTodoPruneTimer();
     document.body.classList.remove('is-app-view', 'has-bottom-nav');
     if (persistentDock) persistentDock.element.hidden = true;
     activeUsername = null;
@@ -657,6 +709,7 @@ function render(): void {
 
   document.body.classList.add('is-app-view');
   const store = ensureUserStore(session.username);
+  scheduleNextTodoPrune(session.username, store);
   if (cloudSyncEnabled && initialSyncUsername !== session.username) {
     initialSyncUsername = session.username;
     lastVisibilitySyncMs = Date.now();
@@ -689,6 +742,7 @@ function render(): void {
       username: session.username,
       onLogout: () => {
         cancelPendingCloudSync();
+        clearTodoPruneTimer();
         clearSession();
         activeUsername = null;
         storeCache = null;
@@ -763,7 +817,12 @@ function render(): void {
   const savedScrollTop = sameView && wasMainMounted ? mainShell.main.scrollTop : 0;
 
   let content: HTMLElement;
-  if (route === 'goals') {
+  if (route === 'todo') {
+    content = buildTodoView(ctx, todoFilter, (nextFilter) => {
+      todoFilter = nextFilter;
+      render();
+    });
+  } else if (route === 'goals') {
     content = buildGoalsView(ctx, goalsFilter, (nextFilter) => {
       goalsFilter = nextFilter;
       render();

@@ -49,3 +49,30 @@ export function iconGemini(size = 15): SVGSVGElement {
   );
 }
 
+export function iconChecklist(size = 18): SVGSVGElement {
+  return makeSvg(
+    [
+      { tag: 'path', attrs: { d: 'M3.5 7.5L5.5 9.5L9.5 5.5' } },
+      { tag: 'path', attrs: { d: 'M12 7.5H20.5' } },
+      { tag: 'path', attrs: { d: 'M3.5 16.5L5.5 18.5L9.5 14.5' } },
+      { tag: 'path', attrs: { d: 'M12 16.5H20.5' } },
+    ],
+    size
+  );
+}
+
+export function iconPin(size = 15): SVGSVGElement {
+  return makeSvg(
+    [
+      { tag: 'line', attrs: { x1: '12', y1: '17', x2: '12', y2: '22' } },
+      {
+        tag: 'path',
+        attrs: {
+          d: 'M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z',
+        },
+      },
+    ],
+    size
+  );
+}
+

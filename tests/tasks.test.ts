@@ -28,27 +28,42 @@ import {
   getWeekStartMonday,
   parseDDMMYYYYToISO,
 } from '../src/domain/dates.ts';
-import { getTodaySummary } from '../src/domain/schedule.ts';
+import { getTodaySummary, getTodayTodos } from '../src/domain/schedule.ts';
 import {
+  TODO_AUTO_DELETE_MS,
   addGoal,
   addMilestone,
   addTask,
+  addTodo,
+  clearCompletedTodos,
+  convertTodoToGoalTask,
   createEmptyStore,
+  getNextCompletedTodoExpiryMs,
+  pruneExpiredCompletedTodos,
   reconcileStoreCommit,
   removeTaskLogById,
   softDeleteTask,
+  softDeleteTodo,
   toggleTaskLog,
+  toggleTodo,
+  toggleTodoPin,
   updateTask,
+  updateTodo,
   validateGoalInput,
   validateTaskInput,
+  validateTodoInput,
 } from '../src/domain/store.ts';
 import {
   decodeFirestoreTasksStore,
+  decodeFirestoreTodosDoc,
   encodeFirestoreTasksStore,
+  encodeFirestoreTodosDoc,
   isCloudSyncEnabled,
   mergeTasksStores,
   syncPreferencesWithRtdb,
   syncTasksStoreWithFirestore,
+  syncTodosWithFirestore,
+  syncUserSession,
 } from '../src/domain/sync.ts';
 
 test('4 AM day cutoff counts 1:00 AM and 3:59 AM as previous day, 4:00 AM as new day', () => {
@@ -1113,6 +1128,191 @@ test('buildGeminiQuestionsPayload & buildGeminiGenerationPayload wrap Q&A pairs,
   assert.equal(genPayload.additionalDetails, 'Keep Sunday light for fun jamming');
   assert.equal(genPayload.replanContext?.milestones[0].tasks[0].start, '26/12/2026');
 });
+
+test('standalone To-Do items stay isolated from goal progress & heat-map while surfacing due/pinned items on Today', () => {
+  const t1 = new Date('2026-12-28T09:00:00.000Z');
+  const t2 = new Date('2026-12-28T10:00:00.000Z');
+  let store = createEmptyStore();
+
+  const g = addGoal(store, { title: 'Learn Rust', deadline: '2027-01-10' }, t1);
+  store = g.store;
+
+  assert.equal(validateTodoInput({ title: '  ' }), 'Title required');
+  assert.equal(validateTodoInput({ title: 'Buy milk', dueDate: 'invalid' }), 'Due date must be DD/MM/YYYY');
+
+  const dueToday = addTodo(store, { title: 'Pay rent', dueDate: '2026-12-28', notes: 'Before 6 PM' }, t1);
+  store = dueToday.store;
+  const pinnedItem = addTodo(store, { title: 'Call Alex', pinned: true }, t1);
+  store = pinnedItem.store;
+  const futureItem = addTodo(store, { title: 'Book flights', dueDate: '2026-12-30' }, t1);
+  store = futureItem.store;
+  const inboxItem = addTodo(store, { title: 'Clean desk' }, t1);
+  store = inboxItem.store;
+
+  const todayList = getTodayTodos(store, '2026-12-28');
+  assert.equal(todayList.length, 2);
+  assert.deepEqual(
+    todayList.map((t) => t.title),
+    ['Call Alex', 'Pay rent']
+  );
+
+  // Toggle completed today -> stays visible on Today on 2026-12-28, disappears on 2026-12-29
+  store = toggleTodo(store, dueToday.todo.id, '2026-12-28', t2).store;
+  assert.equal(getTodayTodos(store, '2026-12-28').length, 2);
+  assert.equal(getTodayTodos(store, '2026-12-29').length, 1);
+
+  // Goal progress and Activity heat-map are untouched by To-Dos
+  assert.equal(computeGoalProgress(store, g.goal).planned, 0);
+  const dayDetail = evaluateDayActivity(store, '2026-12-28', '2026-12-28');
+  assert.equal(dayDetail.dueCount, 0);
+  assert.equal(dayDetail.doneCount, 0);
+
+  // Pinning, updating, clearing done, and converting to a Goal Task work cleanly
+  store = toggleTodoPin(store, inboxItem.todo.id, t2);
+  assert.equal(getTodayTodos(store, '2026-12-29').length, 2);
+
+  store = updateTodo(store, futureItem.todo.id, {
+    title: 'Book return flights',
+    dueDate: '2026-12-31',
+    pinned: false,
+    notes: 'Window seat',
+  });
+  assert.equal(
+    store.todos.find((t) => t.id === futureItem.todo.id)?.title,
+    'Book return flights'
+  );
+
+  const cleared = clearCompletedTodos(store, t2);
+  assert.equal(cleared.clearedCount, 1);
+  store = cleared.store;
+  assert.equal(store.todos.filter((t) => t.deletedAt === null).length, 3);
+
+  const moved = convertTodoToGoalTask(store, futureItem.todo.id, g.goal.id, '2026-12-28', t2);
+  assert.ok(moved.task);
+  assert.equal(moved.task?.type, 'once');
+  assert.equal(moved.task?.startDate, '2026-12-31');
+  assert.equal(
+    moved.store.todos.find((t) => t.id === futureItem.todo.id)?.deletedAt !== null,
+    true
+  );
+});
+
+test('To-Do Firestore doc encode/decode, LWW merge, UNDO tombstones, and non-blocking sync work end to end', async () => {
+  const t1 = new Date('2026-12-28T08:00:00.000Z');
+  const t2 = new Date('2026-12-28T09:00:00.000Z');
+  const tUndo = new Date('2026-12-28T09:05:00.000Z');
+
+  let local = createEmptyStore();
+  const added = addTodo(local, { title: 'Order coffee beans', pinned: true, notes: '250g' }, t1);
+  local = added.store;
+
+  const encoded = encodeFirestoreTodosDoc(local.todos, t1);
+  const decoded = decodeFirestoreTodosDoc(encoded);
+  assert.ok(decoded);
+  assert.equal(decoded?.length, 1);
+  assert.equal(decoded?.[0].title, 'Order coffee beans');
+  assert.equal(decoded?.[0].pinned, true);
+
+  // UNDO tombstone beats older remote copy
+  const deleted = softDeleteTodo(local, added.todo.id, t2);
+  const reconciled = reconcileStoreCommit(deleted.store, deleted.snapshot, tUndo);
+  const merged = mergeTasksStores(reconciled, deleted.store);
+  assert.equal(merged.merged.todos.find((t) => t.id === added.todo.id)?.deletedAt, null);
+  assert.equal(merged.changedRemote, true);
+
+  // syncTodosWithFirestore merges remote 200 doc
+  let remoteStore = createEmptyStore();
+  remoteStore = addTodo(remoteStore, { title: 'Remote errand', dueDate: '2026-12-29' }, t2).store;
+  const remoteDoc = encodeFirestoreTodosDoc(remoteStore.todos, t2);
+
+  const mockFetch = (async (_url: string, init?: RequestInit) => {
+    if ((init?.method ?? 'GET') === 'GET') {
+      return new Response(JSON.stringify(remoteDoc), { status: 200 });
+    }
+    return new Response(JSON.stringify({ name: 'ok' }), { status: 200 });
+  }) as typeof fetch;
+
+  const syncRes = await syncTodosWithFirestore('alice', local.todos, {
+    fetchImpl: mockFetch,
+    now: t2,
+  });
+  assert.equal(syncRes.ok, true);
+  assert.equal(syncRes.todos.length, 2);
+
+  // If /tasks/todos returns 403 while /tasks/store and RTDB prefs succeed, syncUserSession stays ok
+  const gStore = addGoal(createEmptyStore(), { title: 'Keep syncing', deadline: '2027-01-31' }, t1).store;
+  const partialBlockedFetch = (async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/tasks/todos')) {
+      return new Response(JSON.stringify({ error: { code: 403 } }), { status: 403 });
+    }
+    if (url.includes('prefs.json')) {
+      return new Response(JSON.stringify(null), { status: 200 });
+    }
+    if ((init?.method ?? 'GET') === 'GET') {
+      return new Response(JSON.stringify({ error: { code: 404 } }), { status: 404 });
+    }
+    return new Response(JSON.stringify({ name: 'ok' }), { status: 200 });
+  }) as typeof fetch;
+
+  const sessionRes = await syncUserSession({
+    username: 'alice',
+    localStore: { ...gStore, todos: local.todos },
+    localPrefs: { theme: 'dark', heatmapFullYear: false, updatedAt: null },
+    fetchImpl: partialBlockedFetch,
+    now: t2,
+  });
+  assert.equal(sessionRes.ok, true);
+  assert.equal(sessionRes.storeResult.store.todos.length, 1);
+});
+
+test('completed To-Do items auto-delete after 24 hours of no changes, but stay if edited or unchecked', () => {
+  const tStart = new Date('2026-12-28T08:00:00.000Z');
+  const tDone = new Date('2026-12-28T09:00:00.000Z');
+  const tEdited = new Date('2026-12-28T20:00:00.000Z');
+  const t23h59m = new Date(tDone.getTime() + TODO_AUTO_DELETE_MS - 60_000);
+  const t24h00m = new Date(tDone.getTime() + TODO_AUTO_DELETE_MS);
+  const tEditedPlus24h = new Date(tEdited.getTime() + TODO_AUTO_DELETE_MS);
+
+  let store = createEmptyStore();
+  const a = addTodo(store, { title: 'Unchanged completed item' }, tStart);
+  store = a.store;
+  const b = addTodo(store, { title: 'Edited completed item' }, tStart);
+  store = b.store;
+  const c = addTodo(store, { title: 'Still open item' }, tStart);
+  store = c.store;
+
+  store = toggleTodo(store, a.todo.id, '2026-12-28', tDone).store;
+  store = toggleTodo(store, b.todo.id, '2026-12-28', tDone).store;
+
+  // Editing item B resets its 24h inactivity clock to tEdited
+  store = updateTodo(
+    store,
+    b.todo.id,
+    { title: 'Edited completed item', notes: 'Updated note' },
+    tEdited
+  );
+
+  // Just before 24h from tDone: nothing pruned
+  const before = pruneExpiredCompletedTodos(store, t23h59m);
+  assert.equal(before.prunedCount, 0);
+  assert.equal(getNextCompletedTodoExpiryMs(store, t23h59m), 60_000);
+
+  // At exactly 24h from tDone: item A is soft-deleted, item B (edited later) and item C (open) remain
+  const at24h = pruneExpiredCompletedTodos(store, t24h00m);
+  assert.equal(at24h.prunedCount, 1);
+  assert.ok(at24h.store.todos.find((t) => t.id === a.todo.id)?.deletedAt !== null);
+  assert.equal(at24h.store.todos.find((t) => t.id === b.todo.id)?.deletedAt, null);
+  assert.equal(at24h.store.todos.find((t) => t.id === c.todo.id)?.deletedAt, null);
+
+  // At 24h from tEdited: item B is now pruned too; open item C stays untouched
+  const afterEdit24h = pruneExpiredCompletedTodos(at24h.store, tEditedPlus24h);
+  assert.equal(afterEdit24h.prunedCount, 1);
+  assert.ok(afterEdit24h.store.todos.find((t) => t.id === b.todo.id)?.deletedAt !== null);
+  assert.equal(afterEdit24h.store.todos.find((t) => t.id === c.todo.id)?.deletedAt, null);
+  assert.equal(getNextCompletedTodoExpiryMs(afterEdit24h.store, tEditedPlus24h), null);
+});
+
+
 
 
 

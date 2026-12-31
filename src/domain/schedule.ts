@@ -8,6 +8,7 @@ import type {
   TodayGoalGroup,
   TodaySummary,
   TodayTaskItem,
+  TodoItem,
 } from './types.ts';
 
 export function isLogActive(log: TaskLog | undefined | null): log is TaskLog {
@@ -194,4 +195,31 @@ export function getTodaySummary(store: TasksStore, logicalDay: string): TodaySum
     doneMinutes,
     totalMinutes,
   };
+}
+
+/**
+ * Return To-Do items relevant to TODAY:
+ * - Open items that are pinned OR due on/before logicalDay
+ * - Completed items that were completed on logicalDay (so they remain visible & toggleable today)
+ */
+export function getTodayTodos(store: TasksStore, logicalDay: string): TodoItem[] {
+  const todos = store.todos ?? [];
+  const relevant = todos.filter((todo) => {
+    if (todo.deletedAt !== null) return false;
+    if (todo.completedAt !== null) {
+      return todo.completedDay === logicalDay;
+    }
+    return todo.pinned || (todo.dueDate !== null && todo.dueDate <= logicalDay);
+  });
+
+  return relevant.slice().sort((a, b) => {
+    const aDone = a.completedAt !== null;
+    const bDone = b.completedAt !== null;
+    if (aDone !== bDone) return aDone ? 1 : -1;
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    const dueA = a.dueDate ?? '9999-12-31';
+    const dueB = b.dueDate ?? '9999-12-31';
+    if (dueA !== dueB) return dueA.localeCompare(dueB);
+    return a.createdAt.localeCompare(b.createdAt);
+  });
 }

@@ -4,12 +4,14 @@ import {
   getLogicalDay,
   parseDDMMYYYYToISO,
 } from '../domain/dates.ts';
-import type { Goal, Milestone, Task, TaskType } from '../domain/types.ts';
+import type { Goal, Milestone, Task, TaskType, TodoItem } from '../domain/types.ts';
 import {
   validateGoalInput,
   validateTaskInput,
+  validateTodoInput,
   type GoalInput,
   type TaskInput,
+  type TodoInput,
 } from '../domain/store.ts';
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -426,6 +428,132 @@ export function openConfirmDeleteSheet({
     actions.append(cancelBtn, confirmBtn);
     body.append(msgEl, actions);
     panel.appendChild(body);
+  });
+}
+
+export function openTodoSheet({
+  todo = null,
+  activeGoals = [],
+  onSave,
+  onMoveToGoal,
+}: {
+  todo?: TodoItem | null;
+  activeGoals?: Goal[];
+  onSave: (input: TodoInput) => void;
+  onMoveToGoal?: (goalId: string) => void;
+}): void {
+  const isEdit = Boolean(todo);
+  let pinned = todo?.pinned ?? false;
+
+  openSheet(isEdit ? 'EDIT TO-DO' : 'NEW TO-DO', (close, panel) => {
+    const form = el('form', 'sheet-form');
+    form.noValidate = true;
+
+    const titleGroup = el('div', 'field-group');
+    const titleLabel = el('label', 'field-label', 'TO-DO TITLE');
+    titleLabel.setAttribute('for', 'todo-title-input');
+    const titleInput = el('input', 'field-input');
+    titleInput.id = 'todo-title-input';
+    titleInput.type = 'text';
+    titleInput.placeholder = 'e.g. Pay electricity bill';
+    titleInput.maxLength = 140;
+    titleInput.value = todo?.title ?? '';
+    titleGroup.append(titleLabel, titleInput);
+
+    const dueGroup = el('div', 'field-group');
+    const dueLabel = el('label', 'field-label', 'DUE DATE (DD/MM/YYYY · OPT)');
+    dueLabel.setAttribute('for', 'todo-due-input');
+    const dueInput = createDDMMYYYYInput('todo-due-input', todo?.dueDate ?? null);
+    dueGroup.append(dueLabel, dueInput);
+
+    const pinRow = el('div', 'theme-toggle-row todo-pin-switch-row');
+    const pinLabel = el('span', 'field-label', 'PIN TO TODAY');
+    const pinMeta = el('div', 'theme-toggle-meta');
+    const pinState = el('span', 'theme-toggle-state mono', pinned ? 'ON' : 'OFF');
+    const pinSwitch = el('button', 'switch');
+    pinSwitch.type = 'button';
+    pinSwitch.setAttribute('role', 'switch');
+    pinSwitch.setAttribute('aria-checked', String(pinned));
+    pinSwitch.setAttribute('aria-label', 'Pin to-do to Today tab');
+    pinSwitch.appendChild(el('span', 'switch-thumb'));
+    pinSwitch.addEventListener('click', () => {
+      pinned = !pinned;
+      pinState.textContent = pinned ? 'ON' : 'OFF';
+      pinSwitch.setAttribute('aria-checked', String(pinned));
+    });
+    pinMeta.append(pinState, pinSwitch);
+    pinRow.append(pinLabel, pinMeta);
+
+    const notesGroup = el('div', 'field-group');
+    const notesLabel = el('label', 'field-label', 'NOTES (OPT)');
+    notesLabel.setAttribute('for', 'todo-notes-input');
+    const notesInput = el('textarea', 'field-textarea');
+    notesInput.id = 'todo-notes-input';
+    notesInput.rows = 2;
+    notesInput.maxLength = 400;
+    notesInput.placeholder = 'Optional details...';
+    notesInput.value = todo?.notes ?? '';
+    notesGroup.append(notesLabel, notesInput);
+
+    const errEl = el('p', 'sheet-error');
+    errEl.hidden = true;
+
+    const actions = el('div', 'sheet-actions');
+    const cancelBtn = el('button', 'btn btn-outline btn-compact', 'CANCEL');
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', close);
+
+    const saveBtn = el('button', 'btn btn-primary btn-compact', 'SAVE');
+    saveBtn.type = 'submit';
+    actions.append(cancelBtn, saveBtn);
+
+    form.append(titleGroup, dueGroup, pinRow, notesGroup, errEl, actions);
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const rawDue = dueInput.value.trim();
+      const parsedDue = rawDue === '' ? null : (parseDDMMYYYYToISO(rawDue) ?? 'invalid');
+      const input: TodoInput = {
+        title: titleInput.value,
+        dueDate: parsedDue,
+        pinned,
+        notes: notesInput.value,
+      };
+      const error = validateTodoInput(input);
+      if (error) {
+        errEl.textContent = error;
+        errEl.hidden = false;
+        return;
+      }
+      close();
+      onSave(input);
+    });
+
+    panel.appendChild(form);
+
+    if (isEdit && onMoveToGoal && activeGoals.length > 0) {
+      const moveBox = el('div', 'todo-move-box');
+      const moveLabel = el('label', 'field-label', 'CONVERT TO GOAL TASK');
+      moveLabel.setAttribute('for', 'todo-move-goal-select');
+      const moveRow = el('div', 'todo-move-row');
+      const goalSelect = el('select', 'field-select');
+      goalSelect.id = 'todo-move-goal-select';
+      for (const g of activeGoals) {
+        const opt = el('option', undefined, g.title);
+        opt.value = g.id;
+        goalSelect.appendChild(opt);
+      }
+      const moveBtn = el('button', 'btn btn-outline btn-compact', 'MOVE');
+      moveBtn.type = 'button';
+      moveBtn.addEventListener('click', () => {
+        if (!goalSelect.value) return;
+        close();
+        onMoveToGoal(goalSelect.value);
+      });
+      moveRow.append(goalSelect, moveBtn);
+      moveBox.append(moveLabel, moveRow);
+      panel.appendChild(moveBox);
+    }
   });
 }
 

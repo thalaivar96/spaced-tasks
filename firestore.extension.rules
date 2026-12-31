@@ -2,38 +2,66 @@
 // Composed into firestore.rules via: npm run compose-rules
 
 match /tasks/{docId} {
-  allow get: if isValidUsername(username) && docId == 'store';
+  allow get: if isValidUsername(username) && (docId == 'store' || docId == 'todos');
   allow list: if false;
 
   allow create: if isValidUsername(username)
-    && docId == 'store'
     && accountExists(username)
-    && incoming().keys().hasAll(['version', 'updatedAt', 'goals', 'milestones', 'tasks', 'logs'])
-    && incoming().keys().hasOnly(['version', 'updatedAt', 'goals', 'milestones', 'tasks', 'logs'])
-    && incoming().version is int
-    && incoming().version == 1
-    && incoming().updatedAt is string
-    && incoming().updatedAt.size() >= 10
-    && incoming().updatedAt.size() <= 40
-    && incoming().goals is list
-    && incoming().milestones is list
-    && incoming().tasks is list
-    && incoming().logs is list;
+    && (
+      (
+        docId == 'store'
+        && incoming().keys().hasAll(['version', 'updatedAt', 'goals', 'milestones', 'tasks', 'logs'])
+        && incoming().keys().hasOnly(['version', 'updatedAt', 'goals', 'milestones', 'tasks', 'logs'])
+        && incoming().version is int
+        && incoming().version == 1
+        && incoming().updatedAt is string
+        && incoming().updatedAt.size() >= 10
+        && incoming().updatedAt.size() <= 40
+        && incoming().goals is list
+        && incoming().milestones is list
+        && incoming().tasks is list
+        && incoming().logs is list
+      ) || (
+        docId == 'todos'
+        && incoming().keys().hasAll(['version', 'updatedAt', 'todos'])
+        && incoming().keys().hasOnly(['version', 'updatedAt', 'todos'])
+        && incoming().version is int
+        && incoming().version == 1
+        && incoming().updatedAt is string
+        && incoming().updatedAt.size() >= 10
+        && incoming().updatedAt.size() <= 40
+        && incoming().todos is list
+      )
+    );
 
   allow update: if isValidUsername(username)
-    && docId == 'store'
     && accountExists(username)
-    && incoming().keys().hasAll(['version', 'updatedAt', 'goals', 'milestones', 'tasks', 'logs'])
-    && incoming().keys().hasOnly(['version', 'updatedAt', 'goals', 'milestones', 'tasks', 'logs'])
-    && incoming().version is int
-    && incoming().version == 1
-    && incoming().updatedAt is string
-    && incoming().updatedAt.size() >= 10
-    && incoming().updatedAt.size() <= 40
-    && incoming().goals is list
-    && incoming().milestones is list
-    && incoming().tasks is list
-    && incoming().logs is list;
+    && (
+      (
+        docId == 'store'
+        && incoming().keys().hasAll(['version', 'updatedAt', 'goals', 'milestones', 'tasks', 'logs'])
+        && incoming().keys().hasOnly(['version', 'updatedAt', 'goals', 'milestones', 'tasks', 'logs'])
+        && incoming().version is int
+        && incoming().version == 1
+        && incoming().updatedAt is string
+        && incoming().updatedAt.size() >= 10
+        && incoming().updatedAt.size() <= 40
+        && incoming().goals is list
+        && incoming().milestones is list
+        && incoming().tasks is list
+        && incoming().logs is list
+      ) || (
+        docId == 'todos'
+        && incoming().keys().hasAll(['version', 'updatedAt', 'todos'])
+        && incoming().keys().hasOnly(['version', 'updatedAt', 'todos'])
+        && incoming().version is int
+        && incoming().version == 1
+        && incoming().updatedAt is string
+        && incoming().updatedAt.size() >= 10
+        && incoming().updatedAt.size() <= 40
+        && incoming().todos is list
+      )
+    );
 
   allow delete: if false;
 }
